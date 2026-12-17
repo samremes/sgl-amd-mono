@@ -20,17 +20,20 @@ from __future__ import annotations
 import importlib
 import logging
 import math
+import os
+from collections.abc import Mapping
 from typing import Any
 
 import torch
 
+from sgl_amd_mono.inkling2.gfx950.blocks.exchange import LINE_DWORDS, LineCodec
 from sgl_amd_mono.inkling2.gfx950.models.inkling2.config import Inkling2Config
 from sgl_amd_mono.inkling2.gfx950.models.inkling2.engine import (
     Inkling2Engine,
     StateKind,
     build_tables,
 )
-from sgl_amd_mono.inkling2.gfx950.spec import DType
+from sgl_amd_mono.inkling2.gfx950.spec import DType, Scope
 
 from .binding import (
     BoundStates,
@@ -88,6 +91,9 @@ SGLANG_READS = {
     "srt/model_executor/forward_context.py": (
         "get_attn_backend",
         "get_token_to_kv_pool",
+    ),
+    "srt/model_executor/runner_backend_utils/hicache_graph_events.py": (
+        "wait_for_layer_loads",
     ),
     "srt/environ.py": ("envs",),
 }
@@ -187,6 +193,56 @@ def _default_kv_table_width(context_len: int, kv_page_tokens: int) -> int:
     return max(1, math.ceil(context_len / max(1, kv_page_tokens)))
 
 
+def resolve_width_codec(
+    width: int,
+    *,
+    codec: LineCodec | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> LineCodec:
+    """Resolve the ``LineCodec`` for one decode width from explicit ``codec`` or ``SGLANG_AMD_MONO_INKLING2_INKLING2_ALLREDUCE``.
+
+    Supports ``"bf16"`` (default lossless), ``"int4"`` (QuickReduce INT4 across all widths),
+    and ``"auto"`` (``bf16`` for ``width < 64``, ``int4`` for ``width >= 64``).
+    """
+    if isinstance(codec, LineCodec):
+        return codec
+    env = os.environ if environ is None else environ
+    raw = (
+        codec
+        if codec is not None
+        else (
+            env.get("SGLANG_AMD_MONO_INKLING2_INKLING2_ALLREDUCE")
+            or env.get("SGLANG_AMD_MONO_INKLING2_ALLREDUCE")
+            or "bf16"
+        )
+    )
+    mode = str(raw).strip().lower()
+    if mode in ("", "bf16"):
+        return LineCodec.BF16
+    if mode == "int4":
+        return LineCodec.INT4
+    if mode in ("auto", "int4_wide"):
+        return LineCodec.INT4 if width >= 64 else LineCodec.BF16
+    raise ValueError(
+        f"unsupported Inkling-2 allreduce codec/policy {raw!r}; expected 'bf16', 'int4', or 'auto'"
+    )
+
+
+def resolve_allreduce_policy(
+    widths: tuple[int, ...] | list[int],
+    *,
+    codec: LineCodec | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[dict[int, LineCodec], LineCodec]:
+    """Return ``(codecs_by_width, shared_peer_codec)`` so all widths share one ``PeerGroup``."""
+    codecs_by_w = {
+        int(w): resolve_width_codec(int(w), codec=codec, environ=environ)
+        for w in widths
+    }
+    peer_codec = max(codecs_by_w.values(), key=lambda c: LINE_DWORDS[c])
+    return codecs_by_w, peer_codec
+
+
 def peer_layout_key(derived: Any) -> tuple:
     """Exact physical ``PeerGroup`` mailbox layout key for a checked ``DerivedTape``.
 
@@ -237,6 +293,7 @@ class Inkling2MonoRunner:
         tokens_per_request: int = 1,
         aux_taps: tuple[int, ...] = (),
         bound_states: BoundStates | None = None,
+        codecs_by_width: dict[int, LineCodec] | None = None,
     ) -> None:
         self.model = model
         self.config = config
@@ -262,9 +319,14 @@ class Inkling2MonoRunner:
         self.tokens_per_request = int(tokens_per_request)
         self.aux_taps = tuple(aux_taps)
         self.bound_states = bound_states
+        self.codecs_by_width: dict[int, LineCodec] = (
+            dict(codecs_by_width) if codecs_by_width is not None else {}
+        )
         self._state_sig: dict[tuple[StateKind, int], tuple] | None = (
             state_signature(bound_states.states) if bound_states is not None else None
         )
+        self._captured_state_sig: dict[tuple[StateKind, int], tuple] | None = None
+        self._kv_pool: Any = None
         self._widths = tuple(sorted(sessions))
 
     @property
@@ -279,6 +341,92 @@ class Inkling2MonoRunner:
     def widths(self) -> tuple[int, ...]:
         return self._widths
 
+    def _resolve_kv_pool(self, forward_batch: Any = None, kv_pool: Any = None) -> Any:
+        if kv_pool is not None:
+            return kv_pool
+        if forward_batch is not None:
+            pool = getattr(forward_batch, "token_to_kv_pool", None)
+            if pool is not None:
+                return pool
+        if self._kv_pool is not None:
+            return self._kv_pool
+        try:
+            from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
+
+            return get_token_to_kv_pool()
+        except (ImportError, AttributeError, AssertionError, RuntimeError):
+            return None
+
+    def _verify_kv_pool_stable(self, kv_pool: Any) -> None:
+        if self._state_sig is None:
+            raise RuntimeError(
+                "Inkling2MonoRunner.before_replay called before KV/ShortConv pools were bound"
+            )
+        for i in range(self.config.num_layers):
+            for kind, getter in (
+                (StateKind.KV_K_CACHE, "get_key_buffer"),
+                (StateKind.KV_V_CACHE, "get_value_buffer"),
+            ):
+                key = (kind, i)
+                expected = self._state_sig.get(key)
+                if expected is None:
+                    continue
+                buf = getattr(kv_pool, getter)(i)
+                actual = (
+                    buf.data_ptr(),
+                    buf.dtype,
+                    tuple(buf.shape),
+                    tuple(buf.stride()),
+                )
+                if actual != expected:
+                    raise RuntimeError(
+                        f"Inkling2MonoRunner {kind.name}[{i}] pointer/layout changed after binding; "
+                        "KV pools must remain at fixed addresses under HiCache/CUDA graph replay"
+                    )
+        f2s_expected = self._state_sig.get((StateKind.KV_FULL_TO_SWA, 0))
+        if f2s_expected is not None:
+            f2s = getattr(kv_pool, "full_to_swa_index_mapping", None)
+            actual = (
+                None
+                if not isinstance(f2s, torch.Tensor)
+                else (f2s.data_ptr(), f2s.dtype, tuple(f2s.shape), tuple(f2s.stride()))
+            )
+            if actual != f2s_expected:
+                raise RuntimeError(
+                    "Inkling2MonoRunner KV_FULL_TO_SWA pointer/layout changed after binding"
+                )
+
+    def _wait_for_hicache_loads(self, kv_pool: Any = None) -> None:
+        """Wait for any pending HiCache layer KV loads when not inside CUDA graph capture."""
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return
+        pool = self._resolve_kv_pool(kv_pool=kv_pool)
+        if pool is None:
+            return
+        counter = getattr(pool, "layer_transfer_counter", None)
+        if counter is None or getattr(counter, "consumer_index", -1) < 0:
+            return
+        try:
+            from sglang.srt.model_executor.runner_backend_utils.hicache_graph_events import (
+                wait_for_layer_loads,
+            )
+        except (ImportError, ModuleNotFoundError):
+            for layer in range(counter.num_layers):
+                counter.wait_until(layer)
+            return
+        wait_for_layer_loads(pool)
+
+    def before_replay(self, kv_pool: Any = None) -> None:
+        """Verify fixed-address pool stability and wait for pending HiCache layer loads before graph replay."""
+        pool = self._resolve_kv_pool(kv_pool=kv_pool)
+        if pool is not None:
+            self._verify_kv_pool_stable(pool)
+        elif self._state_sig is None:
+            raise RuntimeError(
+                "Inkling2MonoRunner.before_replay called before KV/ShortConv pools were bound"
+            )
+        self._wait_for_hicache_loads(pool)
+
     def _ensure_states_bound(self, forward_batch: Any, attn_backend: Any) -> None:
         """Bind (or verify unchanged pointers for) SGLang's KV cache and ShortConv state pools.
 
@@ -291,6 +439,10 @@ class Inkling2MonoRunner:
                 raise RuntimeError(
                     "Inkling2MonoRunner entered CUDA graph capture before KV/ShortConv pools were bound"
                 )
+            cap_pool = self._resolve_kv_pool(forward_batch=forward_batch)
+            if cap_pool is not None:
+                self._verify_kv_pool_stable(cap_pool)
+            self._captured_state_sig = self._state_sig
             return
 
         kv_pool = getattr(forward_batch, "token_to_kv_pool", None)
@@ -315,7 +467,21 @@ class Inkling2MonoRunner:
         )
         new_sig = state_signature(new_states.states)
         if new_sig == self._state_sig:
+            self._kv_pool = kv_pool
             return
+        if self._captured_state_sig is not None and new_sig != self._captured_state_sig:
+            raise RuntimeError(
+                "Inkling2MonoRunner KV/ShortConv pool addresses changed after CUDA graph capture; "
+                "pools must remain at fixed addresses"
+            )
+        if (
+            self._state_sig is not None
+            and getattr(kv_pool, "layer_transfer_counter", None) is not None
+        ):
+            raise RuntimeError(
+                "Inkling2MonoRunner KV/ShortConv pool addresses changed under HiCache; "
+                "pools must remain at fixed addresses"
+            )
 
         if new_states.kv_page_tokens != self.kv_page_tokens:
             raise RuntimeError(
@@ -397,6 +563,7 @@ class Inkling2MonoRunner:
             session.bind(tables)
         self.bound_states = new_states
         self._state_sig = new_sig
+        self._kv_pool = kv_pool
 
     def _fallback_forward(
         self,
@@ -450,6 +617,7 @@ class Inkling2MonoRunner:
             attn_backend = get_attn_backend()
 
         self._ensure_states_bound(forward_batch, attn_backend)
+        self._wait_for_hicache_loads(self._resolve_kv_pool(forward_batch=forward_batch))
 
         session = self.sessions[rows]
         stager = self.stagers[rows]
@@ -494,24 +662,33 @@ class Inkling2MonoRunner:
     def reset(self) -> None:
         """Reset all per-layout ``StepSession`` sync/peer state and per-width device flag buffers."""
         reset_sync_ids: set[int] = set()
+        zeroed_buf_ids: set[int] = set()
         for sess in self.sessions.values():
             step_sess = getattr(sess, "session", None)
             sync_t = getattr(step_sess, "sync", None)
             if sync_t is not None and id(sync_t) in reset_sync_ids:
-                # Shared sync/PeerGroup already reset; still zero this width's private device flags.
+                # Shared sync/PeerGroup already reset; zero any unshared private device flags once.
                 zero_names = getattr(sess, "_RESET_ZERO_BUFFERS", ())
                 bufs = getattr(sess, "bound_buffers", None) or getattr(
                     sess, "buffers", {}
                 )
                 for name in zero_names:
                     buf = bufs.get(name)
-                    if buf is not None:
+                    if buf is not None and id(buf) not in zeroed_buf_ids:
                         buf.zero_()
+                        zeroed_buf_ids.add(id(buf))
             else:
                 if sync_t is not None:
                     reset_sync_ids.add(id(sync_t))
                 if hasattr(sess, "reset"):
                     sess.reset()
+                bufs = getattr(sess, "bound_buffers", None) or getattr(
+                    sess, "buffers", {}
+                )
+                for name in getattr(sess, "_RESET_ZERO_BUFFERS", ()):
+                    buf = bufs.get(name)
+                    if buf is not None:
+                        zeroed_buf_ids.add(id(buf))
 
     def close(self) -> None:
         """Release all HIP IPC ``PeerGroup`` allocations cleanly."""
@@ -521,8 +698,14 @@ class Inkling2MonoRunner:
         self.peers_by_width = {}
 
 
-def build_inkling2_runner(model: Any, hf_config: Any, ctx: Any) -> Inkling2MonoRunner:
-    """``MonoSpec.build`` entry point for Inkling-2-Small on gfx950 (decode & DSpark q=8 verify)."""
+def build_inkling2_runner(
+    model: Any,
+    hf_config: Any,
+    ctx: Any,
+    *,
+    codec: LineCodec | str | None = None,
+) -> Inkling2MonoRunner:
+    """``MonoSpec.build`` entry point for Inkling-2-Small on gfx950 (decode & DSpark q in {4, 6, 8} verify)."""
     from sglang.srt.environ import envs
     from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
 
@@ -655,19 +838,30 @@ def build_inkling2_runner(model: Any, hf_config: Any, ctx: Any) -> Inkling2MonoR
         for w in widths
     }
 
-    # Allocate one PeerGroup (and shared StepSession) per distinct physical mailbox layout.
-    # Widths with identical peer layout (e.g. 1/2/4/8) safely share one PeerGroup and step sequence;
-    # widths with different line counts (e.g. 8 vs 16 vs 32) get distinct PeerGroups so payload words
-    # of one width can never alias the ready flags of another.
-    derived_by_w = {
+    # Share ONE max-width PeerGroup and ONE StepSession across all widths 1..max_width:
+    # peer_capacity_rows fixes attn_peer/moe_peer payload & flag offsets identically for every width,
+    # and shared_buffers pools non-peer device scratch to max(elements(grid)) across widths.
+    peer_capacity_rows = max(widths)
+    codec_spec = (
+        codec
+        if codec is not None
+        else getattr(ctx, "allreduce", getattr(ctx, "codec", None))
+    )
+    codecs_by_w, peer_codec = resolve_allreduce_policy(widths, codec=codec_spec)
+
+    specs_by_w = {
         w: make_tape_spec(
             engines[w],
             cu_lds_bytes=cu_lds_bytes,
+            codec=codecs_by_w[w],
+            peer_capacity_rows=peer_capacity_rows,
+            peer_codec=peer_codec,
             embed_vocab_local=bound_w.embed_vocab_local,
             embed_vocab_offset=embed_offset_arg,
-        )[0].check()
+        )[0]
         for w in widths
     }
+    derived_by_w = {w: specs_by_w[w].check() for w in widths}
     peer_groups_by_key: dict[tuple, Any] = {}
     peers_by_width: dict[int, Any] = {}
     layout_key_by_w: dict[int, tuple] = {}
@@ -687,6 +881,26 @@ def build_inkling2_runner(model: Any, hf_config: Any, ctx: Any) -> Inkling2MonoR
                 peer_groups_by_key[lkey] = pg
             peers_by_width[w] = peer_groups_by_key[lkey]
 
+    shared_buffers: dict[str, torch.Tensor] | None = None
+    if all(hasattr(spec, "buffers") for spec in specs_by_w.values()):
+        max_elems: dict[str, tuple[DType, int]] = {}
+        for spec in specs_by_w.values():
+            for b in spec.buffers:
+                if b.scope is Scope.PEER:
+                    continue
+                elems = b.elements(grid)
+                prev = max_elems.get(b.name)
+                if prev is not None and prev[0] != b.dtype:
+                    raise ValueError(
+                        f"shared buffer {b.name!r} has mismatched dtypes across widths: {prev[0]} vs {b.dtype}"
+                    )
+                if prev is None or elems > prev[1]:
+                    max_elems[b.name] = (b.dtype, elems)
+        shared_buffers = {
+            name: torch.zeros(elems, dtype=rtm.TORCH_DTYPES[dtype], device=device)
+            for name, (dtype, elems) in max_elems.items()
+        }
+
     sessions: dict[int, Any] = {}
     stagers: dict[int, DecodeInputStager] = {}
     weight_tables = build_tables(bound_w.weights, {}, device=device)
@@ -694,18 +908,23 @@ def build_inkling2_runner(model: Any, hf_config: Any, ctx: Any) -> Inkling2MonoR
 
     for w in widths:
         lkey = layout_key_by_w.get(w, ("tp1",))
-        sess = inkling2_session(
-            engines[w],
-            grid=grid,
-            cu_lds_bytes=cu_lds_bytes,
-            device=device,
-            peers=peers_by_width.get(w),
-            shared_step=shared_steps.get(lkey),
-            rank=rank,
-            embed_vocab_local=bound_w.embed_vocab_local,
-            embed_vocab_offset=embed_offset_arg,
-            timeout_seconds=float(ctx.deadline_s),
-        )
+        sess_kw: dict[str, Any] = {
+            "grid": grid,
+            "cu_lds_bytes": cu_lds_bytes,
+            "device": device,
+            "peers": peers_by_width.get(w),
+            "shared_step": shared_steps.get(lkey),
+            "rank": rank,
+            "codec": codecs_by_w[w],
+            "peer_capacity_rows": peer_capacity_rows,
+            "peer_codec": peer_codec,
+            "embed_vocab_local": bound_w.embed_vocab_local,
+            "embed_vocab_offset": embed_offset_arg,
+            "timeout_seconds": float(ctx.deadline_s),
+        }
+        if shared_buffers is not None:
+            sess_kw["shared_buffers"] = shared_buffers
+        sess = inkling2_session(engines[w], **sess_kw)
         if lkey not in shared_steps:
             shared_steps[lkey] = sess.session
         sess.bind(weight_tables)
@@ -724,6 +943,9 @@ def build_inkling2_runner(model: Any, hf_config: Any, ctx: Any) -> Inkling2MonoR
         sessions[w].launch = compile_inkling2(
             engines[w],
             cu_lds_bytes=cu_lds_bytes,
+            codec=codecs_by_w[w],
+            peer_capacity_rows=peer_capacity_rows,
+            peer_codec=peer_codec,
             embed_vocab_local=bound_w.embed_vocab_local,
             embed_vocab_offset=embed_offset_arg,
         )
@@ -741,6 +963,7 @@ def build_inkling2_runner(model: Any, hf_config: Any, ctx: Any) -> Inkling2MonoR
         kv_table_width=kv_table_width,
         tokens_per_request=q,
         aux_taps=aux_taps,
+        codecs_by_width=codecs_by_w,
     )
 
 
@@ -751,7 +974,7 @@ def make_spec(spec_mod: Any | None = None):
         return None
     api_version = getattr(mod, "MONOKERNEL_API_VERSION", 1)
     features = {mod.Feature.EXPERT_PARALLEL}
-    for feat_name in ("SPECULATIVE_DECODING", "EPLB"):
+    for feat_name in ("SPECULATIVE_DECODING", "EPLB", "KV_OFFLOAD"):
         feat = getattr(mod.Feature, feat_name, None)
         if feat is not None:
             features.add(feat)
@@ -791,4 +1014,6 @@ __all__ = [
     "build_inkling2_runner",
     "make_spec",
     "peer_layout_key",
+    "resolve_allreduce_policy",
+    "resolve_width_codec",
 ]

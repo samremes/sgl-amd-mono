@@ -107,7 +107,7 @@ class PeerGroup:
                     addresses[peer] = self._mapped[peer] = self._open(raw)
         self.table = torch.tensor(addresses, dtype=torch.int64, device=self.device)
 
-    def __enter__(self) -> "PeerGroup":
+    def __enter__(self):
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> None:

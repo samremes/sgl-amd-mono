@@ -9,6 +9,8 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 import torch
 
+from sgl_amd_mono.common.plan import kernel_sources
+
 from . import runtime_core as _core
 from .runtime_core import (
     AGENT,
@@ -29,8 +31,6 @@ from .runtime_core import (
     read_xcd_id,
     realtime,
 )
-
-from sgl_amd_mono.common.plan import kernel_sources
 
 SOURCES = kernel_sources(__name__)
 

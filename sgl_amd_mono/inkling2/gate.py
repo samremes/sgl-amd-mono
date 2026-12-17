@@ -24,9 +24,9 @@ from .binding import (
 SUPPORTED_ISA = "gfx950"
 RESIDENT_BLOCKS = 256
 SUPPORTED_TP_SIZES = (1, 2, 4, 8)
-DEFAULT_WIDTHS = (1, 2, 4, 8, 16, 32)
+DEFAULT_WIDTHS = (1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256)
 SUPPORTED_SPEC_ALGORITHMS = frozenset({"DSPARK"})
-SUPPORTED_VERIFY_Q = frozenset({8})
+SUPPORTED_VERIFY_Q = frozenset({4, 6, 8})
 SUPPORTED_KV_DTYPES = frozenset({"auto", "bfloat16", "bf16"})
 SUPPORTED_DTYPES = frozenset({"auto", "bfloat16", "bf16"})
 SAFE_QUICK_REDUCE_VALUES = frozenset({"", "none", "int4"})
@@ -136,13 +136,29 @@ def config_disable_reasons(
         )
 
     # Quick-reduce quantization: ROCm images often export INT8 globally, which degrades Inkling-2 prefill/fallback.
-    # monokernel decode uses its own lossless BF16 PeerLines all-reduce (never QuickReduce), so INT4 prefill is safe.
+    # monokernel decode uses PeerLines (lossless BF16 by default; optional INT4/auto via SGLANG_AMD_MONO_INKLING2_INKLING2_ALLREDUCE),
+    # never ROCm QuickReduce on routed steps, so INT4 prefill is safe.
     qr = _norm_str(env.get("ROCM_QUICK_REDUCE_QUANTIZATION", ""))
     if qr not in SAFE_QUICK_REDUCE_VALUES:
         reasons.append(
             f"ROCM_QUICK_REDUCE_QUANTIZATION={env.get('ROCM_QUICK_REDUCE_QUANTIZATION')!r} uses unsupported "
             "all-reduce quantization; set ROCM_QUICK_REDUCE_QUANTIZATION=NONE or INT4 for Inkling-2-Small"
         )
+
+    # KV offload: HiCache (enable_hierarchical_cache=True) is supported via wait_for_layer_loads;
+    # other offload backends remain untested with the monokernel's fixed-address pools.
+    for attr, flag in (
+        ("enable_lmcache", "--enable-lmcache"),
+        ("enable_flexkv", "--enable-flexkv"),
+        (
+            "disaggregation_decode_enable_offload_kvcache",
+            "--disaggregation-decode-enable-offload-kvcache",
+        ),
+    ):
+        if getattr(cfg, attr, False):
+            reasons.append(
+                f"{flag} is unsupported; Inkling-2 monokernel supports HiCache (--enable-hierarchical-cache) only for KV offload"
+            )
 
     # Swap-only EPLB (SGLang #55903): moves experts and permutes gate.weight/bias in place at fixed addresses
     # with 1:1 physical=logical slots. Redundant experts or generic EPLB manager are unsupported.
@@ -169,7 +185,7 @@ def config_disable_reasons(
             "enable_scattered_sconv is unsupported; Inkling-2 requires full-width ShortConv states"
         )
 
-    # Speculative decoding: DSpark target_verify at q=8 (rows 8, 16, 32 -> bs 1, 2, 4)
+    # Speculative decoding: DSpark target_verify at q in {4, 6, 8} (covers reqs = 1, 2, 4, 8, 16, 32)
     spec_algo = getattr(cfg, "speculative_algorithm", None)
     if spec_algo is not None:
         algo_up = str(spec_algo).strip().upper()

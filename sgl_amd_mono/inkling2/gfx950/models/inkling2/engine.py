@@ -200,9 +200,6 @@ class Inkling2Engine:
     """Whether MXFP4 ``w13`` uses 16-row gate/up interleaving (``shuffle_weight_a16w4``)."""
     fp8_gate_up_interleave: bool = False
     """Whether MXFP8 ``w13`` uses 16-row gate/up interleaving (SGLang PR #55901 ``shuffle_weight_a16w4``)."""
-    use_iod_flags: bool = True
-    moe_a8w4: bool = True
-    """Use MXFP8 activations x MXFP4 weights on L0..39 (False = A4W4; L40..47 always A8W8)."""
     head_mode: str = "none"
     """``'none'`` (export final hidden), ``'logits'``, ``'sample'``, or ``'verify'``."""
     aux_taps: tuple[int, ...] = ()

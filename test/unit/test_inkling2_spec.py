@@ -17,8 +17,8 @@ def _load_registry():
     ):
         try:
             return __import__(mod_name, fromlist=["find_spec"])
-        except Exception:
-            continue
+        except ImportError:
+            pass
     return None
 
 
@@ -89,15 +89,20 @@ def test_plugin_registers_inkling2_spec():
 
 
 def test_inkling2_spec_metadata():
+    expected_widths = (1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256)
     assert inkling2.SPEC_NAME == "inkling2_gfx950"
-    assert inkling2.WIDTHS == (1, 2, 4, 8, 16, 32)
+    assert inkling2.WIDTHS == expected_widths
+    assert gate.SUPPORTED_VERIFY_Q == frozenset({4, 6, 8})
     if _load_registry() is not None:
+        spec_mod = _load_registry()
         assert inkling2.SPEC is not None
         assert inkling2.SPEC.name == "inkling2_gfx950"
-        assert inkling2.SPEC.widths == (1, 2, 4, 8, 16, 32)
+        assert inkling2.SPEC.widths("gfx950") == expected_widths
+        assert spec_mod.Feature.KV_OFFLOAD in inkling2.SPEC.features
+        assert spec_mod.Feature.RAGGED_VERIFY not in inkling2.SPEC.features
 
 
-def test_inkling2_gate_accepts_tp8_ep8_and_refuses_invalid_config():
+def test_inkling2_gate_accepts_tp8_ep8_hicache_and_q468():
     hf_cfg = SimpleNamespace(
         text_config=_valid_text_config(),
         architectures=["Inkling2ForConditionalGeneration"],
@@ -113,6 +118,10 @@ def test_inkling2_gate_accepts_tp8_ep8_and_refuses_invalid_config():
         speculative_algorithm=None,
         enable_eplb=False,
         ep_num_redundant_experts=0,
+        enable_hierarchical_cache=True,
+        enable_lmcache=False,
+        enable_flexkv=False,
+        disaggregation_decode_enable_offload_kvcache=False,
     )
     reasons = gate.config_disable_reasons(
         valid_cfg,
@@ -124,6 +133,41 @@ def test_inkling2_gate_accepts_tp8_ep8_and_refuses_invalid_config():
     )
     assert reasons == []
 
+    for q in (4, 6, 8):
+        spec_cfg = SimpleNamespace(
+            **{
+                **valid_cfg.__dict__,
+                "speculative_algorithm": "DSPARK",
+                "speculative_num_draft_tokens": q,
+            }
+        )
+        assert (
+            gate.config_disable_reasons(
+                spec_cfg,
+                hf_cfg,
+                isa="gfx950",
+                cu_count=256,
+                environ={"ROCM_QUICK_REDUCE_QUANTIZATION": "NONE"},
+                check_flydsl=False,
+            )
+            == []
+        )
+
+    for bad_flag in (
+        "enable_lmcache",
+        "enable_flexkv",
+        "disaggregation_decode_enable_offload_kvcache",
+    ):
+        offload_cfg = SimpleNamespace(**{**valid_cfg.__dict__, bad_flag: True})
+        assert gate.config_disable_reasons(
+            offload_cfg,
+            hf_cfg,
+            isa="gfx950",
+            cu_count=256,
+            environ={"ROCM_QUICK_REDUCE_QUANTIZATION": "NONE"},
+            check_flydsl=False,
+        )
+
     bad_cfg = SimpleNamespace(**{**valid_cfg.__dict__, "ep_size": 1, "moe_tp_size": 8})
     bad = gate.config_disable_reasons(
         bad_cfg,
@@ -134,3 +178,27 @@ def test_inkling2_gate_accepts_tp8_ep8_and_refuses_invalid_config():
         check_flydsl=False,
     )
     assert bad
+
+
+def test_inkling2_wide_tapespec_lds_fit():
+    from sgl_amd_mono.inkling2.gfx950.models.inkling2.config import Inkling2Config
+    from sgl_amd_mono.inkling2.gfx950.models.inkling2.engine import Inkling2Engine
+    from sgl_amd_mono.inkling2.gfx950.models.inkling2.model import make_tape_spec
+
+    for tp in (8, 4):
+        cfg = Inkling2Config.inkling2_small(tp=tp)
+        for q, rows in ((1, 64), (1, 128), (1, 256), (4, 128), (6, 192), (8, 256)):
+            eng = Inkling2Engine(
+                config=cfg,
+                requests=rows // q,
+                q=q,
+                rank=0,
+                kv_page_tokens=128,
+                kv_table_width=1,
+                kv_layout_nhd=True,
+                kv_direct_req_to_token=True,
+                kv_hybrid_swa=True,
+                head_mode="none",
+            )
+            spec, _ = make_tape_spec(eng, cu_lds_bytes=163840, peer_capacity_rows=256)
+            assert spec.check().lds_bytes <= 163840

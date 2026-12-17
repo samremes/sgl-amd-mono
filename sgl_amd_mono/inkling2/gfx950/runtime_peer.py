@@ -22,6 +22,14 @@ from .runtime_core import (
 from .spec import PEER_PAIR_BYTES, DType
 
 
+def _u64_uniform(addr: fx.Int64) -> fx.Int64:
+    """Promote a 64-bit address loaded from memory into wave-uniform SGPRs."""
+
+    lo = mem.readfirstlane(fx.Int32(addr & fx.Int64(0xFFFFFFFF)))
+    hi = mem.readfirstlane(fx.Int32((addr >> fx.Int64(32)) & fx.Int64(0xFFFFFFFF)))
+    return (fx.Int64(hi) << fx.Int64(32)) | (fx.Int64(lo) & fx.Int64(0xFFFFFFFF))
+
+
 class PeerBinding(NamedTuple):
     """A kernel's handle on its tensor-parallel group: ``PeerGroup.table`` and
     this rank (an Int32)."""
@@ -34,18 +42,21 @@ class PeerTable(TraceInvariant):
     """What every ``PeerAccessor`` of a kernel shares, built once in ``serve``.
 
     ``bases[r]`` is rank ``r``'s mailbox allocation as this process maps it and
-    ``own`` is this rank's, all loaded once before the request loop: a table
-    load between two pushes would make the compiler drain every pending store
-    first, so each push would wait for the one before it to land.  The control
-    words, sync words, mailbox and timeout are what ``peer_wait`` needs to give
-    up.
+    ``own`` is this rank's, all loaded once before the request loop into wave-uniform
+    SGPRs so descriptors never emit VGPR waterfall loops and a table load between two
+    pushes never drains pending stores.  The control words, sync words, mailbox and
+    timeout are what ``peer_wait`` needs to give up.
     """
 
     def __init__(self, binding, ranks, words, sync, mailbox, timeout_ticks):
         self.ranks = ranks
         self.rank = binding.rank
-        self.bases = tuple(binding.table[fx.Int32(r)] for r in range(ranks))
-        self.own = binding.table[binding.rank]
+        self.bases = tuple(
+            _u64_uniform(binding.table[fx.Int32(r)]) for r in range(ranks)
+        )
+        self.own = (
+            self.bases[0] if ranks == 1 else _u64_uniform(binding.table[binding.rank])
+        )
         self.words = words
         self.sync = sync
         self.mailbox = mailbox
@@ -209,6 +220,10 @@ class PeerLines(TraceInvariant):
         self._writable = writable
         self._row_bytes = row_bytes
         self._flags = count // line_dwords
+        if (count + self._flags) * 4 >= (1 << 32):
+            raise ValueError(
+                f"PeerLines {name!r} row extent ({(count + self._flags) * 4} bytes) exceeds 32-bit descriptor limit"
+            )
 
     @property
     def count(self):
@@ -226,6 +241,45 @@ class PeerLines(TraceInvariant):
         row = self._slot * fx.Int32(self._peers.ranks) + fx.Int32(src)
         return fx.Int64(self._offset) + fx.Int64(row) * fx.Int64(self._row_bytes)
 
+    def _base_for(self, dst):
+        """Wave-uniform SGPR base address of rank ``dst``'s mailbox allocation."""
+        if isinstance(dst, int):
+            if not 0 <= dst < self._peers.ranks:
+                raise ValueError(f"dst rank {dst} outside [0, {self._peers.ranks})")
+            return self._peers.bases[dst]
+        if self._peers.ranks == 1:
+            return self._peers.bases[0]
+        d = mem.readfirstlane(fx.Int32(dst))
+        base = self._peers.bases[0]
+        for r in range(1, self._peers.ranks):
+            base = (d == fx.Int32(r)).select(self._peers.bases[r], base)
+        return base
+
+    def _dst_in_range(self, dst):
+        if isinstance(dst, int):
+            return None
+        d = mem.readfirstlane(fx.Int32(dst))
+        return (d >= fx.Int32(0)) & (d < fx.Int32(self._peers.ranks))
+
+    def _rotated_bases(self):
+        """Peer mailbox SGPR bases rotated by ``(rank + r) % ranks`` to avoid rank-0 XGMI incast."""
+        ranks = self._peers.ranks
+        if ranks == 1:
+            return (self._peers.bases[0],)
+        if isinstance(self._peers.rank, int):
+            return tuple(
+                self._peers.bases[(self._peers.rank + r) % ranks] for r in range(ranks)
+            )
+        r0 = mem.readfirstlane(fx.Int32(self._peers.rank))
+        out = []
+        for step_r in range(ranks):
+            if ranks & (ranks - 1) == 0:
+                dst = (r0 + fx.Int32(step_r)) & fx.Int32(ranks - 1)
+            else:
+                dst = (r0 + fx.Int32(step_r)) % fx.Int32(ranks)
+            out.append(self._base_for(dst))
+        return tuple(out)
+
     def push(self, dword, value, n, live=None):
         """Store this thread's ``n`` i32 ``value`` at payload dword ``dword`` of this rank's row in every rank's mailbox."""
 
@@ -241,7 +295,7 @@ class PeerLines(TraceInvariant):
             else live.select(fx.Int32(dword), fx.Int32(self._count))
         )
         row = self._row(self._peers.rank)
-        for base in self._peers.bases:
+        for base in self._rotated_bases():
             mem.store(
                 base + row,
                 index,
@@ -252,11 +306,48 @@ class PeerLines(TraceInvariant):
                 extent=self._count,
             )
 
+    def push_to(self, dst, dword, value, n, live=None):
+        """Store this thread's ``n`` i32 ``value`` at payload dword ``dword`` of this rank's row in rank ``dst``'s mailbox.
+
+        ``dst`` must be a Python ``int`` or a wave-uniform ``Int32``.
+        """
+
+        if not self._writable:
+            raise PermissionError(f"phase did not declare a write of {self.name!r}")
+        if self._peers.polled:
+            raise RuntimeError(
+                f"{self.name!r}: a push after a poll in one phase can deadlock across ranks"
+            )
+        dst_ok = self._dst_in_range(dst)
+        eff_live = (
+            live if dst_ok is None else (dst_ok if live is None else (live & dst_ok))
+        )
+        index = (
+            fx.Int32(dword)
+            if eff_live is None
+            else eff_live.select(fx.Int32(dword), fx.Int32(self._count))
+        )
+        row = self._row(self._peers.rank)
+        base = self._base_for(dst)
+        mem.store(
+            base + row,
+            index,
+            value,
+            fx.Int32,
+            n,
+            mem.CachePolicy.SYSTEM,
+            extent=self._count,
+        )
+
     def publish(self, line, live=None, drained=False):
         """Drain this thread's stores, then store the use's tag into flag ``line`` of every rank."""
 
         if not self._writable:
             raise PermissionError(f"phase did not declare a write of {self.name!r}")
+        if self._peers.polled:
+            raise RuntimeError(
+                f"{self.name!r}: a push after a poll in one phase can deadlock across ranks"
+            )
         if not drained:
             wait_stores()
         index = fx.Int32(self._count) + (
@@ -265,7 +356,7 @@ class PeerLines(TraceInvariant):
             else live.select(fx.Int32(line), fx.Int32(self._flags))
         )
         row = self._row(self._peers.rank)
-        for base in self._peers.bases:
+        for base in self._rotated_bases():
             mem.store(
                 base + row,
                 index,
@@ -275,6 +366,41 @@ class PeerLines(TraceInvariant):
                 mem.CachePolicy.SYSTEM,
                 extent=self._count + self._flags,
             )
+
+    def publish_to(self, dst, line, live=None, drained=False):
+        """Drain this thread's stores, then store the use's tag into flag ``line`` of rank ``dst``.
+
+        ``dst`` must be a Python ``int`` or a wave-uniform ``Int32``.
+        """
+
+        if not self._writable:
+            raise PermissionError(f"phase did not declare a write of {self.name!r}")
+        if self._peers.polled:
+            raise RuntimeError(
+                f"{self.name!r}: a push after a poll in one phase can deadlock across ranks"
+            )
+        if not drained:
+            wait_stores()
+        dst_ok = self._dst_in_range(dst)
+        eff_live = (
+            live if dst_ok is None else (dst_ok if live is None else (live & dst_ok))
+        )
+        index = fx.Int32(self._count) + (
+            fx.Int32(line)
+            if eff_live is None
+            else eff_live.select(fx.Int32(line), fx.Int32(self._flags))
+        )
+        row = self._row(self._peers.rank)
+        base = self._base_for(dst)
+        mem.store(
+            base + row,
+            index,
+            fx.Int32(self._tag),
+            fx.Int32,
+            1,
+            mem.CachePolicy.SYSTEM,
+            extent=self._count + self._flags,
+        )
 
     def _flag_pointer(self, src, line):
         address = (
@@ -319,17 +445,42 @@ class PeerLines(TraceInvariant):
         gates = peer_wait(self, locations)
         return [gates[i * ranks : (i + 1) * ranks] for i in range(len(lines))]
 
+    def wait_from(self, sources):
+        """Poll until each ``(src, line)`` flag carries the tag (``src`` may be static or lane-varying)."""
+
+        self._peers.polled |= self._writable
+        return list(peer_wait(self, tuple(sources)))
+
     def load(self, src, dword, gate, n):
         """``n`` payload dwords of rank ``src``'s row at ``dword``, after the poll whose difference ``gate`` covers their line."""
 
-        value = mem.load(
-            self._peers.own + self._row(src),
-            fx.Int32(dword) + gate,
-            fx.Int32,
-            n,
-            mem.CachePolicy.SYSTEM,
-            extent=self._count,
-        )
+        if isinstance(src, int):
+            value = mem.load(
+                self._peers.own + self._row(src),
+                fx.Int32(dword) + gate,
+                fx.Int32,
+                n,
+                mem.CachePolicy.SYSTEM,
+                extent=self._count,
+            )
+        else:
+            row_dwords = self._row_bytes // 4
+            extent = 2 * self._peers.ranks * row_dwords
+            if extent * 4 >= (1 << 32):
+                raise ValueError(
+                    f"PeerLines {self.name!r} dynamic load extent ({extent * 4} bytes) exceeds 32-bit descriptor limit"
+                )
+            row_idx = (
+                self._slot * fx.Int32(self._peers.ranks) + fx.Int32(src)
+            ) * fx.Int32(row_dwords)
+            value = mem.load(
+                self._peers.own + fx.Int64(self._offset),
+                row_idx + fx.Int32(dword) + gate,
+                fx.Int32,
+                n,
+                mem.CachePolicy.SYSTEM,
+                extent=extent,
+            )
         return fx.Int32(value) if n == 1 else fx.Vector(value)
 
     def fetch(self, reads):
@@ -343,6 +494,15 @@ class PeerLines(TraceInvariant):
                 for src in range(ranks)
             ]
             for (_, spans), gate in zip(reads, gates)
+        ]
+
+    def fetch_from(self, reads):
+        """Single-source payload of each read, ``(src, line, spans)``: one poll per ``(src, line)``, then every load."""
+
+        gates = self.wait_from([(src, line) for src, line, _ in reads])
+        return [
+            [self.load(src, dword, gate, n) for dword, n in spans]
+            for (src, _, spans), gate in zip(reads, gates)
         ]
 
 

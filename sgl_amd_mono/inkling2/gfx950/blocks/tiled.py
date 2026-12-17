@@ -114,13 +114,27 @@ def mx_put(write, base, col, values):
     )
 
 
-def stage_page(name: str, batch: int, resident_chunks: int = 0) -> Page:
+def stage_page(
+    name: str,
+    batch: int,
+    resident_chunks: int = 0,
+    extra_elems: int = 0,
+    *,
+    m_block: int | None = None,
+) -> Page:
     """Two ``CHUNK``-wide buffers of every (padded) batch row, or, if larger, a resident stage of
-    ``resident_chunks`` K chunks of the ``batch`` real rows (``Gemm(resident=True)``)."""
+    ``resident_chunks`` K chunks of the ``batch`` real rows (``Gemm(resident=True)``) plus optional
+    ``extra_elems`` (e.g. ``WAVEK_WLDS_ELEMS`` for wave-private BF16 weight staging).  With ``m_block``,
+    streamed staging allocates only ``min(batch, m_block)`` rows."""
 
-    resident = batch * resident_stride(resident_chunks) if resident_chunks else 0
+    stage_batch = batch if m_block is None else min(batch, m_block)
+    resident = (
+        (stage_batch * resident_stride(resident_chunks) + extra_elems)
+        if resident_chunks
+        else extra_elems
+    )
     return Page(
-        name, DType.BF16, max(2 * token_tiles(batch) * TILE * XSTRIDE, resident)
+        name, DType.BF16, max(2 * token_tiles(stage_batch) * TILE * XSTRIDE, resident)
     )
 
 
@@ -163,32 +177,35 @@ class Weights(rtm.TraceInvariant):
 
     group_k, slice_k = KGROUP, KSTEP
     """A lane's K offsets in a chunk: ``group_k`` per K group (``l / 16``), ``slice_k`` per MFMA slice."""
+    policy = mem.CachePolicy.CACHED
 
-    def __init__(self, tensor, rows: int, cols: int):
+    def __init__(self, tensor, rows: int, cols: int, policy=mem.CachePolicy.CACHED):
         self.base = tensor if isinstance(tensor, fx.Int64) else mem.base_i64(tensor)
-        self.rows, self.cols = rows, cols
+        self.rows, self.cols, self.policy = rows, cols, policy
 
     def matrix(self, index) -> fx.Int64:
         return self.base + fx.Int64(index) * fx.Int64(self.rows * self.cols * 2)
 
-    def issue(self, matrix_base, row, chunk, group, mask=None):
+    def issue(self, matrix_base, row, chunk, group, mask=None, policy=None):
         """The four 8-element operand loads of a lane's row (clamped into the matrix) at K chunk
         ``chunk``; a column past ``cols`` loads as zero.  With ``mask`` false the loads read zeros and make no
         memory request (an offset past the matrix's extent)."""
 
+        pol = self.policy if policy is None else policy
         row = (row < i32(self.rows)).select(row, i32(self.rows - 1))
         k = chunk * i32(CHUNK) + group * i32(KGROUP)
         extent = None if mask is None else self.rows * self.cols
 
         def load(at):
             if mask is None:
-                return fx.Vector(mem.load(matrix_base, at, fx.BFloat16, 8))
+                return fx.Vector(mem.load(matrix_base, at, fx.BFloat16, 8, pol))
             return fx.Vector(
                 mem.load(
                     matrix_base,
                     mask.select(at, i32(extent)),
                     fx.BFloat16,
                     8,
+                    pol,
                     extent=extent,
                 )
             )
@@ -208,6 +225,63 @@ class Weights(rtm.TraceInvariant):
                 )
             else:
                 loads.append(load(row * i32(self.cols) + k + i32(KSTEP * m)))
+        return loads
+
+    def issue_burst(
+        self,
+        matrix_base,
+        tile_row0,
+        chunk,
+        r_sub,
+        k_sub,
+        mask=None,
+        policy=mem.CachePolicy.NT,
+    ):
+        """Four 64-lane loads of 4 rows x 256B contiguous (2 full 128B cache lines per row) covering
+        the 16-row tile at ``tile_row0`` and K chunk ``chunk``."""
+
+        if self.cols % CHUNK:
+            raise ValueError(
+                f"issue_burst requires cols % {CHUNK} == 0, got {self.cols}"
+            )
+        if self.rows % TILE:
+            raise ValueError(
+                f"issue_burst requires rows % {TILE} == 0, got {self.rows}"
+            )
+        tile_row0 = mem.readfirstlane(
+            i32(
+                (tile_row0 <= i32(self.rows - TILE)).select(
+                    tile_row0, i32(self.rows - TILE)
+                )
+            )
+        )
+        chunk_s = mem.readfirstlane(i32(chunk))
+        # Fold wave-uniform (tile_row0, chunk) into the 64-bit SGPR base so all chunks/tiles share
+        # four per-lane VGPR offsets ``(g * 4 + r_sub) * cols + k_sub * 8`` without VGPR/scratch spills.
+        base = matrix_base + (
+            fx.Int64(tile_row0) * fx.Int64(self.cols)
+            + fx.Int64(chunk_s) * fx.Int64(CHUNK)
+        ) * fx.Int64(2)
+        extent = None if mask is None else TILE * self.cols
+        base_off = r_sub * i32(self.cols) + k_sub * i32(8)
+        loads = []
+        for g in range(4):
+            at = base_off + i32(g * 4 * self.cols)
+            if mask is None:
+                loads.append(fx.Vector(mem.load(base, at, fx.BFloat16, 8, policy)))
+            else:
+                loads.append(
+                    fx.Vector(
+                        mem.load(
+                            base,
+                            mask.select(at, i32(extent)),
+                            fx.BFloat16,
+                            8,
+                            policy,
+                            extent=extent,
+                        )
+                    )
+                )
         return loads
 
     @staticmethod
@@ -232,7 +306,7 @@ class TileMajorWeights(Weights):
             )
         super().__init__(tensor, rows, cols)
 
-    def issue(self, matrix_base, row, chunk, group, mask=None):
+    def issue(self, matrix_base, row, chunk, group, mask=None, policy=None):
         row = (row < i32(self.rows)).select(row, i32(self.rows - 1))
         at = (
             row // i32(TILE) * i32(TILE * self.cols)
@@ -242,6 +316,7 @@ class TileMajorWeights(Weights):
         extent = None if mask is None else self.rows * self.cols
         if mask is not None:
             at = mask.select(at, i32(extent))
+        pol = mem.CachePolicy.NT if policy is None else policy
         return [
             fx.Vector(
                 mem.load(
@@ -249,12 +324,26 @@ class TileMajorWeights(Weights):
                     at + i32(TILE * KSTEP * m),
                     fx.BFloat16,
                     KGROUP,
-                    mem.CachePolicy.NT,
+                    pol,
                     extent=extent,
                 )
             )
             for m in range(SLICES)
         ]
+
+    def issue_burst(
+        self,
+        matrix_base,
+        tile_row0,
+        chunk,
+        r_sub,
+        k_sub,
+        mask=None,
+        policy=mem.CachePolicy.NT,
+    ):
+        raise NotImplementedError(
+            "TileMajorWeights is already tile-major; use issue() instead of issue_burst()"
+        )
 
 
 class _Fp4Matrix(rtm.TraceInvariant):
@@ -711,6 +800,126 @@ class Mxfp4RowWeights(rtm.TraceInvariant):
     mx = staticmethod(Mxfp4Weights.mx)
 
 
+class Fp8ChannelWeights(rtm.TraceInvariant):
+    """An e4m3 ``[matrices, rows, cols]`` stack with one fp32 scale per output row (``formats.FP8_CHANNEL`` or
+    ``formats.FP8_CHANNEL_SHUFFLED``, matching vLLM's ``Fp8PtpcOnlineLinearMethod``).  Supports both W8A8 scaled
+    MFMA (``mx8=True``, constant E8M0=127 in the K loop) and W8A16 bf16 MFMA (``mx8=False``), applying the
+    per-row fp32 scale once in ``finish_acc`` before the epilogue."""
+
+    group_k, slice_k = 4 * KGROUP, KGROUP
+
+    def __init__(
+        self,
+        tensor,
+        scale,
+        rows: int,
+        cols: int,
+        *,
+        shuffled: bool = True,
+        mx8: bool = False,
+        policy=mem.CachePolicy.CACHED,
+    ):
+        if shuffled and (rows % TILE or cols % 32):
+            raise ValueError(
+                f"shuffled PTPC FP8 weights need rows % 16 == 0 and cols % 32 == 0, got {rows}x{cols}"
+            )
+        if rows % 4 or cols % 32:
+            raise ValueError(
+                f"PTPC FP8 weights need rows % 4 == 0 and cols % 32 == 0, got {rows}x{cols}"
+            )
+        self.base, self.scale_base = mem.base_i64(tensor), mem.base_i64(scale)
+        self.rows, self.cols = rows, cols
+        self.shuffled, self.mx8, self.policy = shuffled, mx8, policy
+
+    def matrix(self, index) -> _Fp4Matrix:
+        return _Fp4Matrix(
+            self.base + fx.Int64(index) * fx.Int64(self.rows * self.cols),
+            self.scale_base + fx.Int64(index) * fx.Int64(self.rows * 4),
+        )
+
+    def _at(self, row, k_h):
+        if self.shuffled:
+            return (
+                (row >> i32(4)) * i32(4 * self.cols)
+                + (k_h >> i32(4)) * i32(64)
+                + (row & i32(15)) * i32(4)
+            )
+        return (row * i32(self.cols) + k_h) >> i32(2)
+
+    def issue(self, matrix, row, chunk, group, mask=None):
+        """The lane's 32 e4m3 codes of K chunk ``chunk`` (two 16-byte loads, 100% coalesced when shuffled)."""
+
+        row = (row < i32(self.rows)).select(row, i32(self.rows - 1))
+        words = self.rows * self.cols // 4
+        data = []
+        for h in range(2):
+            k_h = (
+                chunk * i32(CHUNK) + group * i32(16) + i32(64 * h)
+                if self.mx8
+                else chunk * i32(CHUNK) + group * i32(4 * KGROUP) + i32(16 * h)
+            )
+            live = _inside(mask, k_h, self.cols)
+            at = self._at(row, k_h)
+            if live is None:
+                data.append(
+                    fx.Vector(mem.load(matrix.data, at, fx.Int32, 4, self.policy))
+                )
+            else:
+                data.append(
+                    fx.Vector(
+                        mem.load(
+                            matrix.data,
+                            live.select(at, i32(words)),
+                            fx.Int32,
+                            4,
+                            self.policy,
+                            extent=words,
+                        )
+                    )
+                )
+        return data
+
+    @staticmethod
+    def operands(loaded):
+        """Decode ``issue``'s 32 e4m3 codes to four bf16 slice operands (unscaled; row scale applied in ``finish_acc``)."""
+
+        one = f32(1.0).ir_value()
+        out = []
+        for m in range(SLICES):
+            words = [
+                fx.Int32(loaded[m // 2][2 * (m % 2) + w]).ir_value() for w in range(2)
+            ]
+            pairs = [
+                fx.Vector(
+                    fx.rocdl.cvt_scalef32_pk_bf16_fp8(T.vec(2, T.bf16), word, one, high)
+                ).bitcast(fx.Int32)[0]
+                for word in words
+                for high in (False, True)
+            ]
+            out.append(fx.Vector.from_elements(pairs, fx.Int32).bitcast(fx.BFloat16))
+        return out
+
+    @staticmethod
+    def mx(loaded):
+        """``issue``'s codes as the scaled MFMA's A operand with unit E8M0 scale (127)."""
+
+        words = fx.Vector.from_elements(
+            [loaded[h][w] for h in range(2) for w in range(4)], fx.Int32
+        )
+        return words, i32(formats.E8M0_ONE), mx.FMT_FP8
+
+    def finish_acc(self, matrix, first_row, lane, acc):
+        """Multiply a weight tile's accumulators by its four per-channel fp32 scales (one 16-byte load)."""
+
+        row0 = first_row + lane // i32(TILE) * i32(4)
+        safe = (row0 < i32(self.rows)).select(row0, i32(self.rows - 4))
+        s = mem.load(matrix.scale, safe, fx.Float32, 4)
+        return [
+            fx.Vector.from_elements([a[e] * s[e] for e in range(4)], dtype=fx.Float32)
+            for a in acc
+        ]
+
+
 def reader(
     tensor,
     rows: int,
@@ -721,10 +930,15 @@ def reader(
     mx8: bool = False,
 ):
     """The A-operand reader of a ``[matrices, rows, cols]`` stack stored in ``fmt``: bf16, ``formats.MXFP4_SHUFFLED``,
-    ``formats.MXFP4_SCALE_T``, ``formats.MXFP4`` or ``formats.FP8_BLOCK32_E8M0``.  ``policy`` (``formats.MXFP4`` only) is
-    the loads' cache policy; ``mx8`` reads for a ``Gemm(mx8=True)`` (the scaled formats only)."""
+    ``formats.MXFP4_SCALE_T``, ``formats.MXFP4``, ``formats.FP8_BLOCK32_E8M0``, ``formats.FP8_CHANNEL`` or
+    ``formats.FP8_CHANNEL_SHUFFLED``.  ``policy`` is supported for ``formats.MXFP4`` and ``formats.FP8_CHANNEL*``;
+    ``mx8`` reads for a ``Gemm(mx8=True)`` (the scaled formats only)."""
 
-    if policy is not None and fmt != formats.MXFP4:
+    if policy is not None and fmt not in (
+        formats.MXFP4,
+        formats.FP8_CHANNEL,
+        formats.FP8_CHANNEL_SHUFFLED,
+    ):
         raise NotImplementedError(f"a cache policy for {fmt.name} weights")
 
     if fmt == formats.BF16:
@@ -741,6 +955,16 @@ def reader(
         )
     if fmt == formats.FP8_BLOCK32_E8M0:
         return Fp8Block32Weights(tensor, scale, rows, cols, mx8)
+    if fmt in (formats.FP8_CHANNEL, formats.FP8_CHANNEL_SHUFFLED):
+        return Fp8ChannelWeights(
+            tensor,
+            scale,
+            rows,
+            cols,
+            shuffled=fmt == formats.FP8_CHANNEL_SHUFFLED,
+            mx8=mx8,
+            policy=policy or mem.CachePolicy.CACHED,
+        )
     raise NotImplementedError(f"no tiled A-operand reader for {fmt.name} weights")
 
 
@@ -774,7 +998,10 @@ class Gemm(rtm.TraceInvariant):
         depth: int = DEPTH,
         resident: bool = False,
         mx8: bool = False,
+        m_block: int | None = None,
     ):
+        if m_block is not None and m_block <= 0:
+            raise ValueError(f"m_block ({m_block}) must be positive")
         self.page = page
         self.mx8 = mx8
         """W4A8 / W8A8: the activations are staged as MXFP8 (``mx.mxfp8_lanes``, vLLM's quantizer: a 32-group a
@@ -787,7 +1014,8 @@ class Gemm(rtm.TraceInvariant):
         self.tid = i32(tid)
         self.group = self.tid % i32(LANES) // i32(TILE)
         self.batch = batch
-        self.tiles = token_tiles(batch)
+        self.m_block = batch if m_block is None else min(batch, m_block)
+        self.tiles = token_tiles(self.m_block)
         self.k_total = k_total if k_total is not None and k_total % CHUNK else None
         """Set when K is not a multiple of ``CHUNK``: activations past it stage as zero."""
         self.depth = depth
@@ -796,7 +1024,7 @@ class Gemm(rtm.TraceInvariant):
         """Stage a unit's whole K slice of the real batch rows once, then multiply with no barrier per chunk
         (``_resident``); the page must hold ``batch * resident_stride(count)`` elements."""
 
-    def fill(self, source, chunk):
+    def fill(self, source, chunk, row0=0):
         """This thread's loads of chunk ``chunk``: one 16-byte vector per token tile (a list of raw values
         for a ``TwoStage`` source, followed by its liveness when K is ragged)."""
 
@@ -805,7 +1033,16 @@ class Gemm(rtm.TraceInvariant):
         out = []
         for t in range(self.tiles):
             v = i32(t * THREADS) + tid
-            row = v // i32(CHUNK // 8)
+            local_row = v // i32(CHUNK // 8)
+            if self.m_block < self.batch and (t + 1) * TILE > self.m_block:
+                local_row = (local_row < i32(self.m_block)).select(
+                    local_row, i32(self.m_block - 1)
+                )
+            row = (
+                local_row
+                if (isinstance(row0, int) and row0 == 0)
+                else (i32(row0) + local_row)
+            )
             row = (row < i32(self.batch)).select(row, i32(self.batch - 1))
             k = chunk * i32(CHUNK) + (v % i32(CHUNK // 8)) * i32(8)
             if self.k_total is None:
@@ -915,6 +1152,7 @@ class Gemm(rtm.TraceInvariant):
         pending=None,
         limit=None,
         ready=None,
+        row0=0,
     ):
         """Accumulate chunks ``first .. first + count`` (``count >= 1``, a trace-time count) into one accumulator per
         (weight tile, token tile); ``rows`` are this lane's weight rows, one per weight tile.  ``limit``, when given,
@@ -941,7 +1179,16 @@ class Gemm(rtm.TraceInvariant):
             )
         if self.resident:
             return self._resident(
-                source, weights, matrix_base, rows, first, count, pending, ready, limit
+                source,
+                weights,
+                matrix_base,
+                rows,
+                first,
+                count,
+                pending,
+                ready,
+                limit,
+                row0,
             )
         pre = list(pending or ())
         if len(pre) > count:
@@ -949,7 +1196,7 @@ class Gemm(rtm.TraceInvariant):
         pre += [None] * (count - len(pre))
         if count <= UNROLL:
             return self._unrolled(
-                source, weights, matrix_base, rows, first, count, pre, ready
+                source, weights, matrix_base, rows, first, count, pre, ready, row0
             )
         if any(p is not None for p in pre[self.depth :]):
             raise ValueError(
@@ -964,6 +1211,7 @@ class Gemm(rtm.TraceInvariant):
             i32(count) if limit is None else limit,
             pre[: self.depth],
             ready,
+            row0,
         )
 
     def _resident(
@@ -977,6 +1225,7 @@ class Gemm(rtm.TraceInvariant):
         pending=None,
         ready=None,
         limit=None,
+        row0=0,
     ):
         """The unit's activations first (``count`` chunks of the real batch rows, ``fill_resident``), then the
         weights of every chunk, then the activations to LDS behind one barrier, then the chunks' MFMAs in order,
@@ -985,7 +1234,7 @@ class Gemm(rtm.TraceInvariant):
         is the unit's weights already in flight (``preload``), issued before the phase's grid wait.  ``limit``, a
         run-time count ``1 <= limit <= count``: the chunks past it stage as zero and load no weights."""
 
-        items = self.fill_resident(source, first, count, limit)
+        items = self.fill_resident(source, first, count, limit, row0)
         weight_ops = pending
         if weight_ops is not None and limit is not None:
             raise ValueError(
@@ -1005,6 +1254,19 @@ class Gemm(rtm.TraceInvariant):
             weight_ops = preload(
                 weights, matrix_base, rows, first, count, self.group, resident=True
             )
+        elif len(weight_ops) < count:
+            # Partial seam preload: issue the remaining chunks after activation loads so ``put_resident`` waits only
+            # for activations while early chunks multiply in parallel with tail weight fetches.
+            k = len(weight_ops)
+            weight_ops = list(weight_ops) + preload(
+                weights,
+                matrix_base,
+                rows,
+                first + i32(k),
+                count - k,
+                self.group,
+                resident=True,
+            )
         if ready is not None:
             ready()
         self.put_resident(items, source, count)
@@ -1019,7 +1281,7 @@ class Gemm(rtm.TraceInvariant):
         """``(index, count)`` of this thread's 8-element vectors of a resident stage: every thread takes vectors
         ``tid, tid + THREADS, ...``; past the last one a thread repeats it (the same value to the same address)."""
 
-        n = self.batch * count * (CHUNK // 8)
+        n = self.m_block * count * (CHUNK // 8)
         out = []
         for r in range(-(-n // THREADS)):
             v = i32(r * THREADS) + self.tid
@@ -1035,7 +1297,7 @@ class Gemm(rtm.TraceInvariant):
 
         return mx_row_stride(count) if self.mx8 else resident_stride(count)
 
-    def fill_resident(self, source, first, count: int, limit=None):
+    def fill_resident(self, source, first, count: int, limit=None, row0=0):
         """This thread's activation loads of chunks ``first .. first + count`` for the real batch rows; with
         ``limit``, zeros past its first ``limit`` chunks."""
 
@@ -1045,7 +1307,14 @@ class Gemm(rtm.TraceInvariant):
         per_row = count * (CHUNK // 8)
         out = []
         for v in self._resident_vectors(count):
-            row = v // i32(per_row)
+            local_row = v // i32(per_row)
+            row = (
+                local_row
+                if (isinstance(row0, int) and row0 == 0)
+                else (i32(row0) + local_row)
+            )
+            if not (isinstance(row0, int) and row0 == 0):
+                row = (row < i32(self.batch)).select(row, i32(self.batch - 1))
             k = first * i32(CHUNK) + v % i32(per_row) * i32(8)
             if limit is not None:
                 live = v % i32(per_row) // i32(CHUNK // 8) < limit
@@ -1081,28 +1350,29 @@ class Gemm(rtm.TraceInvariant):
                     self._values(item, source),
                 )
 
-    def operands_resident(self, c: int, count: int, t: int, weights):
+    def operands_resident(self, c, count: int, t: int, weights):
         """The four slice operands of token tile ``t`` at chunk ``c`` of a resident stage, at the K offsets of
         ``weights``; a token past the batch reads the last row (its accumulator column is not stored)."""
 
         lane = self.tid % i32(LANES)
         token = i32(t * TILE) + lane % i32(TILE)
-        if (t + 1) * TILE > self.batch:
-            token = (token < i32(self.batch)).select(token, i32(self.batch - 1))
+        if (t + 1) * TILE > self.m_block:
+            token = (token < i32(self.m_block)).select(token, i32(self.m_block - 1))
+        chunk = c if isinstance(c, fx.Int32) else i32(c)
         if self.mx8:
             return self._mx_read(
-                token * i32(self._resident_row(count)) + i32(c * MX_ROW)
+                token * i32(self._resident_row(count)) + chunk * i32(MX_ROW)
             )
         at = (
             token * i32(resident_stride(count))
-            + i32(c * CHUNK)
+            + chunk * i32(CHUNK)
             + lane // i32(TILE) * i32(weights.group_k)
         )
         return [
             self.page.vread(at + i32(weights.slice_k * m), 8) for m in range(SLICES)
         ]
 
-    def multiply_resident(self, c: int, count: int, a, acc, weights):
+    def multiply_resident(self, c, count: int, a, acc, weights):
         acc = [list(row) for row in acc]
         a = [self._a_operands(weights, w) for w in a]
         ops = self.operands_resident(c, count, 0, weights)
@@ -1137,12 +1407,31 @@ class Gemm(rtm.TraceInvariant):
                 acc[mt][t] = mma(a[mt][m], ops[m], acc[mt][t])
 
     def _unrolled(
-        self, source, weights, matrix_base, rows, first, count: int, pre, ready=None
+        self,
+        source,
+        weights,
+        matrix_base,
+        rows,
+        first,
+        count: int,
+        pre,
+        ready=None,
+        row0=0,
     ):
         depth = min(self.depth, count)
         acc = [[zeros4() for _ in range(self.tiles)] for _ in range(self.mtiles)]
         staged = [
-            self.stage(source, weights, matrix_base, rows, first, count, i32(i), pre[i])
+            self.stage(
+                source,
+                weights,
+                matrix_base,
+                rows,
+                first,
+                count,
+                i32(i),
+                pre[i],
+                row0=row0,
+            )
             for i in range(depth)
         ]
         if ready is not None:
@@ -1161,6 +1450,7 @@ class Gemm(rtm.TraceInvariant):
                         count,
                         i32(c + depth),
                         pre[c + depth],
+                        row0=row0,
                     )
                 )
             acc = self.multiply(i32(c % 2), staged[c][1], acc, weights)
@@ -1170,13 +1460,25 @@ class Gemm(rtm.TraceInvariant):
         return acc
 
     @flyc.jit
-    def _loop(self, source, weights, matrix_base, rows, first, count, pre, ready=None):
+    def _loop(
+        self, source, weights, matrix_base, rows, first, count, pre, ready=None, row0=0
+    ):
         """The K loop over a run-time ``count`` (an Int32)."""
 
         depth = self.depth
         acc = [[zeros4() for _ in range(self.tiles)] for _ in range(self.mtiles)]
         staged = [
-            self.stage(source, weights, matrix_base, rows, first, count, i32(i), pre[i])
+            self.stage(
+                source,
+                weights,
+                matrix_base,
+                rows,
+                first,
+                count,
+                i32(i),
+                pre[i],
+                row0=row0,
+            )
             for i in range(depth)
         ]
         a = staged[0][1]
@@ -1188,7 +1490,14 @@ class Gemm(rtm.TraceInvariant):
         fx.barrier()
         for c in range(i32(0), count, i32(1)):
             new_xs, new_a = self.stage(
-                source, weights, matrix_base, rows, first, count, c + i32(depth)
+                source,
+                weights,
+                matrix_base,
+                rows,
+                first,
+                count,
+                c + i32(depth),
+                row0=row0,
             )
             buf = c % i32(2)
             acc = self.multiply(buf, a, acc, weights)
@@ -1212,14 +1521,16 @@ class Gemm(rtm.TraceInvariant):
             ops = ahead
         return acc
 
-    def stage(self, source, weights, matrix_base, rows, first, count: int, i, pre=None):
+    def stage(
+        self, source, weights, matrix_base, rows, first, count: int, i, pre=None, row0=0
+    ):
         """The activation and weight loads of chunk ``first + min(i, count - 1)``, in that order (``put`` waits for
         the activations, and ``vmcnt`` counts in issue order: weights issued first would make it wait for them too,
         48 layers TP2 MXFP4 B128 +1.3% a step); ``pre``: its weight loads, already issued (``preload``)."""
 
         n = i32(count) if isinstance(count, int) else count
         chunk = first + (i < n).select(i, n - i32(1))
-        xs = self.fill(source, chunk)
+        xs = self.fill(source, chunk, row0=row0)
         if pre is None:
             pre = [weights.issue(matrix_base, row, chunk, self.group) for row in rows]
         return xs, pre
@@ -1240,6 +1551,7 @@ class SplitK(rtm.TraceInvariant):
         mtiles: int = 1,
         base: int = 0,
         uneven: bool = False,
+        kwaves: bool = False,
     ):
         chunks = -(-k // CHUNK)
         self.uneven = uneven and chunks % splits != 0
@@ -1256,15 +1568,20 @@ class SplitK(rtm.TraceInvariant):
             raise ValueError(
                 f"uneven slices of {self.per} chunks would unroll; they take the K loop"
             )
-        self.rows, self.k, self.splits, self.mtiles, self.base = (
+        if kwaves and (mtiles != 1 or self.uneven or self.per % WAVES):
+            raise ValueError(
+                f"kwaves requires mtiles=1, even splits, and per ({self.per}) divisible by {WAVES}"
+            )
+        self.rows, self.k, self.splits, self.mtiles, self.base, self.kwaves = (
             rows,
             k,
             splits,
             mtiles,
             base,
+            kwaves,
         )
-        self.unit_rows = ROWS * mtiles
-        """Weight rows a unit covers: ``mtiles`` 16-row tiles a wave."""
+        self.unit_rows = TILE if kwaves else ROWS * mtiles
+        """Weight rows a unit covers: one 16-row tile when ``kwaves``, else ``mtiles`` 16-row tiles a wave."""
         if base % self.unit_rows:
             raise ValueError(
                 f"base row {base} is not a multiple of the {self.unit_rows}-row group"
@@ -1328,20 +1645,25 @@ def unit_preload(
     resident: bool = False,
     depth: int = DEPTH,
     slot=None,
+    max_chunks: int | None = None,
 ):
     """``preload`` of the first unit this worker runs in ``gemm_units`` (with the same ``slot``), its ``pending``; a
-    worker without a unit makes no memory request."""
+    worker without a unit makes no memory request.  With ``max_chunks`` on a resident plan, only the leading
+    ``min(plan.per, max_chunks)`` chunks are issued ahead of the grid wait; ``Gemm._resident`` issues the rest."""
 
     tid = i32(ctx.tid)
     first = ctx.worker if slot is None else slot
     live = first < i32(plan.units)
     _, split, _, rows = _unit_rows(plan, live.select(first, i32(0)), tid)
+    count = (
+        min(plan.per, max_chunks) if resident and max_chunks is not None else plan.per
+    )
     return preload(
         weights,
         matrix_base,
         rows,
         split * i32(plan.per),
-        plan.per,
+        count,
         tid % i32(LANES) // i32(TILE),
         resident=resident,
         depth=depth,
@@ -1380,19 +1702,68 @@ def gemm_unit(
 
     lane = gemm.tid % i32(LANES)
     group, split, firsts, rows = _unit_rows(plan, unit, gemm.tid)
-    acc = gemm.run(
-        source,
-        weights,
-        matrix_base,
-        rows,
-        split * i32(plan.per),
-        plan.per,
-        pending,
-        limit=plan.limit(split),
-        ready=ready,
-    )
-    for mt in fx.range_constexpr(plan.mtiles):
-        epilogue(unit, split, firsts[mt], lane, acc[mt])
+    if fx.const_expr(gemm.m_block >= gemm.batch):
+        acc = gemm.run(
+            source,
+            weights,
+            matrix_base,
+            rows,
+            split * i32(plan.per),
+            plan.per,
+            pending,
+            limit=plan.limit(split),
+            ready=ready,
+        )
+        for mt in fx.range_constexpr(plan.mtiles):
+            tile_acc = (
+                weights.finish_acc(matrix_base, firsts[mt], lane, acc[mt])
+                if hasattr(weights, "finish_acc")
+                else acc[mt]
+            )
+            epilogue(unit, split, firsts[mt], lane, tile_acc)
+    else:
+        m_start = i32(0)
+        if fx.const_expr(pending is not None or ready is not None):
+            m_start = i32(gemm.m_block)
+            acc0 = gemm.run(
+                source,
+                weights,
+                matrix_base,
+                rows,
+                split * i32(plan.per),
+                plan.per,
+                pending,
+                limit=plan.limit(split),
+                ready=ready,
+                row0=i32(0),
+            )
+            for mt in fx.range_constexpr(plan.mtiles):
+                tile_acc = (
+                    weights.finish_acc(matrix_base, firsts[mt], lane, acc0[mt])
+                    if hasattr(weights, "finish_acc")
+                    else acc0[mt]
+                )
+                epilogue(unit, split, firsts[mt], lane, tile_acc, row0=i32(0))
+        for m0 in range(m_start, i32(gemm.batch), i32(gemm.m_block)):
+            acc = gemm.run(
+                source,
+                weights,
+                matrix_base,
+                rows,
+                split * i32(plan.per),
+                plan.per,
+                None,
+                limit=plan.limit(split),
+                ready=None,
+                row0=m0,
+            )
+            for mt in fx.range_constexpr(plan.mtiles):
+                tile_acc = (
+                    weights.finish_acc(matrix_base, firsts[mt], lane, acc[mt])
+                    if hasattr(weights, "finish_acc")
+                    else acc[mt]
+                )
+                epilogue(unit, split, firsts[mt], lane, tile_acc, row0=m0)
     if after is not None:
         after(group, split)
 
@@ -1412,12 +1783,14 @@ def gemm_units(
     ready=None,
 ):
     """Run every unit of ``plan``; ``epilogue(unit, split, first_row, lane, acc)`` finishes it,
-    ``first_row`` being the wave's first weight row.  ``after(group, split)``, when given, runs once per
-    unit behind all four waves' epilogues, in workgroup-uniform control flow.  ``pending``, when given, is the
-    first unit's weights already in flight (``unit_preload``).  ``ready()``, when given, runs once on every worker,
-    workgroup-uniform: inside its first unit's ``Gemm.run`` (behind the prologue's loads), else before the loop.  A worker runs units ``slot, slot + workers, ...``:
-    ``slot`` defaults to ``ctx.worker`` (consecutive units on one XCD); ``ctx.xcd_worker`` deals them round-robin
-    over the XCDs."""
+    ``first_row`` being the wave's first weight row.  When ``gemm.m_block < gemm.batch``, ``epilogue``
+    is called once per M-block with the additional keyword argument ``row0=m0`` (``0, m_block, ...``).
+    ``after(group, split)``, when given, runs once per unit behind all four waves' epilogues, in
+    workgroup-uniform control flow.  ``pending``, when given, is the first unit's weights already in
+    flight (``unit_preload``).  ``ready()``, when given, runs once on every worker, workgroup-uniform:
+    inside its first unit's ``Gemm.run`` (behind the prologue's loads), else before the loop.  A worker
+    runs units ``slot, slot + workers, ...``: ``slot`` defaults to ``ctx.worker`` (consecutive units on
+    one XCD); ``ctx.xcd_worker`` deals them round-robin over the XCDs."""
 
     if gemm.mtiles != plan.mtiles:
         raise ValueError(
@@ -1452,45 +1825,95 @@ def gemm_units(
         gemm_unit(gemm, source, weights, matrix_base, plan, epilogue, unit, after)
 
 
-def store_epilogue(gemm, rows, out, scale=None):
-    """Store each unit's accumulators, times ``scale`` when given, as ``out[token, row]`` (bf16 or f32)."""
+def store_epilogue(gemm, rows, out, scale=None, row_offset: int = 0):
+    """Store each unit's accumulators, times ``scale`` when given, as ``out[token, row_offset + row]`` (bf16 or f32).
+
+    When ``gemm.m_block < gemm.batch``, the returned epilogue accepts ``row0=0`` as a keyword argument.
+    """
 
     @flyc.jit
-    def epilogue(unit, split, first_row, lane, acc):
-        for t in fx.range_constexpr(gemm.tiles):
-            token = i32(t * TILE) + lane % i32(TILE)
-            row = first_row + lane // i32(TILE) * i32(4)
-            value = (
-                acc[t]
-                if scale is None
-                else fx.Vector.from_elements(
-                    [acc[t][e] * scale for e in range(4)], dtype=fx.Float32
-                )
+    def _store_tile(first_row, lane, acc_t, token, local_tok, t_idx: int):
+        row = i32(row_offset) + first_row + lane // i32(TILE) * i32(4)
+        value = (
+            acc_t
+            if scale is None
+            else fx.Vector.from_elements(
+                [acc_t[e] * scale for e in range(4)], dtype=fx.Float32
             )
-            if (token < i32(gemm.batch)) & (row < i32(rows)):
-                out.vstore(token * i32(rows) + row, value, 4)
+        )
+        live = (token < i32(gemm.batch)) & (row < i32(rows))
+        if fx.const_expr(
+            gemm.m_block < gemm.batch and (t_idx + 1) * TILE > gemm.m_block
+        ):
+            live = live & (local_tok < i32(gemm.m_block))
+        if live:
+            out.vstore(token * i32(rows) + row, value, 4)
 
-    return epilogue
+    if gemm.m_block >= gemm.batch:
+
+        @flyc.jit
+        def epilogue(unit, split, first_row, lane, acc):
+            for t in fx.range_constexpr(gemm.tiles):
+                local_tok = i32(t * TILE) + lane % i32(TILE)
+                _store_tile(first_row, lane, acc[t], local_tok, local_tok, t)
+
+        return epilogue
+
+    @flyc.jit
+    def epilogue_blocked(unit, split, first_row, lane, acc, row0=0):
+        for t in fx.range_constexpr(gemm.tiles):
+            local_tok = i32(t * TILE) + lane % i32(TILE)
+            _store_tile(first_row, lane, acc[t], i32(row0) + local_tok, local_tok, t)
+
+    return epilogue_blocked
 
 
 def partial_epilogue(gemm, plan, partials, offset: int = 0):
-    """Store each unit's accumulators as ``partials[offset + (split, token, row - plan.base)]`` (f32)."""
+    """Store each unit's accumulators as ``partials[offset + (split, token, row - plan.base)]`` (f32).
+
+    When ``gemm.m_block < gemm.batch``, the returned epilogue accepts ``row0=0`` as a keyword argument.
+    """
 
     @flyc.jit
-    def epilogue(unit, split, first_row, lane, acc):
-        for t in fx.range_constexpr(gemm.tiles):
-            token = i32(t * TILE) + lane % i32(TILE)
-            if token < i32(gemm.batch):
-                row = first_row - i32(plan.base) + lane // i32(TILE) * i32(4)
-                partials.vstore(
-                    i32(offset)
-                    + (split * i32(gemm.batch) + token) * i32(plan.padded)
-                    + row,
-                    acc[t],
-                    4,
+    def _store_partial_tile(
+        split, first_row, lane, acc_t, token, local_tok, t_idx: int
+    ):
+        live = token < i32(gemm.batch)
+        if fx.const_expr(
+            gemm.m_block < gemm.batch and (t_idx + 1) * TILE > gemm.m_block
+        ):
+            live = live & (local_tok < i32(gemm.m_block))
+        if live:
+            row = first_row - i32(plan.base) + lane // i32(TILE) * i32(4)
+            partials.vstore(
+                i32(offset)
+                + (split * i32(gemm.batch) + token) * i32(plan.padded)
+                + row,
+                acc_t,
+                4,
+            )
+
+    if gemm.m_block >= gemm.batch:
+
+        @flyc.jit
+        def epilogue(unit, split, first_row, lane, acc):
+            for t in fx.range_constexpr(gemm.tiles):
+                local_tok = i32(t * TILE) + lane % i32(TILE)
+                _store_partial_tile(
+                    split, first_row, lane, acc[t], local_tok, local_tok, t
                 )
 
-    return epilogue
+        return epilogue
+
+    @flyc.jit
+    def epilogue_blocked(unit, split, first_row, lane, acc, row0=0):
+        for t in fx.range_constexpr(gemm.tiles):
+            local_tok = i32(t * TILE) + lane % i32(TILE)
+            _store_partial_tile(
+                split, first_row, lane, acc[t], i32(row0) + local_tok, local_tok, t
+            )
+
+    return epilogue_blocked
 
 
 @flyc.jit
@@ -1527,18 +1950,20 @@ def fold(
     by_row: bool = False,
     close=None,
     flush=None,
+    done=None,
 ):
     """Split-K units with a last-arriver fold, as the ``(epilogue, after)`` pair of ``gemm_units``: every unit stores
     its f32 partials and arrives on its row group's counter (``counters[group]``, broadcast through the LDS word
     ``word``, see ``arrive``); the group's last arriver resets the counter, adds the splits' partials in split order,
-    in the accumulator layout, and finishes each weight tile with ``finish(group, split, first_row, lane, acc)``.
+    in the accumulator layout, and finishes each weight tile with ``finish(group, split, first_row, lane, acc)``
+    (plus ``row0=m0`` as a keyword argument when ``gemm.m_block < gemm.batch``).
 
     ``begin(group, first_row, lane)``, when given, issues loads ``finish`` needs that do not depend on the partials and
     returns them; ``finish`` then takes them as a sixth argument.  The last arriver issues them as its fold starts,
     ahead of its partial loads, so the round trips overlap.  ``other(group)`` (two splits only), when given, runs on
     the group's first arriver, which the fold leaves idle otherwise.
 
-    With ``by_row`` the last arriver adds the partials a value a thread, consecutive threads on consecutive rows of
+    With ``by_row`` (only supported when ``gemm.m_block >= gemm.batch``) the last arriver adds the partials a value a thread, consecutive threads on consecutive rows of
     a token, and calls ``finish(token, row, value, live)`` (``row`` from ``plan.base``; ``live`` false past the batch
     or the plan's rows) in workgroup-uniform control flow: a wave's 64 results are contiguous in a row-major
     output, where the accumulator layout's lanes are 16 tokens apart (an exchange push). ``close(token, row, live)``,
@@ -1549,6 +1974,10 @@ def fold(
     if other is not None and plan.splits != 2:
         raise ValueError(
             f"other runs on the first arriver of a two-way fold, the plan has {plan.splits} splits"
+        )
+    if by_row and gemm.m_block < gemm.batch:
+        raise ValueError(
+            f"by_row fold does not support m_block ({gemm.m_block}) < batch ({gemm.batch})"
         )
     if by_row and (begin is not None or other is not None):
         raise ValueError("a by-row fold takes no begin or other")
@@ -1616,33 +2045,69 @@ def fold(
             counters.store(group, i32(0))
         lane = ctx.tid % i32(LANES)
         tops = firsts(group)
-        for mt in fx.range_constexpr(plan.mtiles):
-            top = i32(plan.base) + tops[mt]
-            staged = begin(group, top, lane) if begin is not None else None
-            row = tops[mt] + lane // i32(TILE) * i32(4)
-            tokens = [i32(t * TILE) + lane % i32(TILE) for t in range(gemm.tiles)]
-            tokens = [(token < i32(B)).select(token, i32(B - 1)) for token in tokens]
-            acc = []
-            for t0 in fx.range_constexpr(0, gemm.tiles, span):
-                tiles = range(t0, min(t0 + span, gemm.tiles))
-                loads = [
-                    [
-                        partials.vload(
-                            (i32(s * B) + tokens[t]) * i32(plan.padded) + row, 4
-                        )
-                        for t in tiles
-                    ]
-                    for s in range(plan.splits)
+        if fx.const_expr(gemm.m_block >= B):
+            for mt in fx.range_constexpr(plan.mtiles):
+                top = i32(plan.base) + tops[mt]
+                staged = begin(group, top, lane) if begin is not None else None
+                row = tops[mt] + lane // i32(TILE) * i32(4)
+                tokens = [i32(t * TILE) + lane % i32(TILE) for t in range(gemm.tiles)]
+                tokens = [
+                    (token < i32(B)).select(token, i32(B - 1)) for token in tokens
                 ]
-                for i in fx.range_constexpr(len(tiles)):
-                    total = [loads[0][i][e] for e in range(4)]
-                    for s in fx.range_constexpr(1, plan.splits):
-                        total = [total[e] + loads[s][i][e] for e in range(4)]
-                    acc.append(fx.Vector.from_elements(total, dtype=fx.Float32))
-            if begin is None:
-                finish(group, split, top, lane, acc)
-            else:
-                finish(group, split, top, lane, acc, staged)
+                acc = []
+                for t0 in fx.range_constexpr(0, gemm.tiles, span):
+                    tiles = range(t0, min(t0 + span, gemm.tiles))
+                    loads = [
+                        [
+                            partials.vload(
+                                (i32(s * B) + tokens[t]) * i32(plan.padded) + row, 4
+                            )
+                            for t in tiles
+                        ]
+                        for s in range(plan.splits)
+                    ]
+                    for i in fx.range_constexpr(len(tiles)):
+                        total = [loads[0][i][e] for e in range(4)]
+                        for s in fx.range_constexpr(1, plan.splits):
+                            total = [total[e] + loads[s][i][e] for e in range(4)]
+                        acc.append(fx.Vector.from_elements(total, dtype=fx.Float32))
+                if begin is None:
+                    finish(group, split, top, lane, acc)
+                else:
+                    finish(group, split, top, lane, acc, staged)
+        else:
+            for mt in fx.range_constexpr(plan.mtiles):
+                top = i32(plan.base) + tops[mt]
+                staged = begin(group, top, lane) if begin is not None else None
+                row = tops[mt] + lane // i32(TILE) * i32(4)
+                for m0 in range(i32(0), i32(B), i32(gemm.m_block)):
+                    tokens = [
+                        m0 + i32(t * TILE) + lane % i32(TILE) for t in range(gemm.tiles)
+                    ]
+                    tokens = [
+                        (token < i32(B)).select(token, i32(B - 1)) for token in tokens
+                    ]
+                    acc = []
+                    for t0 in fx.range_constexpr(0, gemm.tiles, span):
+                        tiles = range(t0, min(t0 + span, gemm.tiles))
+                        loads = [
+                            [
+                                partials.vload(
+                                    (i32(s * B) + tokens[t]) * i32(plan.padded) + row, 4
+                                )
+                                for t in tiles
+                            ]
+                            for s in range(plan.splits)
+                        ]
+                        for i in fx.range_constexpr(len(tiles)):
+                            total = [loads[0][i][e] for e in range(4)]
+                            for s in fx.range_constexpr(1, plan.splits):
+                                total = [total[e] + loads[s][i][e] for e in range(4)]
+                            acc.append(fx.Vector.from_elements(total, dtype=fx.Float32))
+                    if begin is None:
+                        finish(group, split, top, lane, acc, row0=m0)
+                    else:
+                        finish(group, split, top, lane, acc, staged, row0=m0)
 
     last = last_by_row if by_row else last_by_tile
 
@@ -1654,11 +2119,15 @@ def fold(
             tools.probe(3, rtm.realtime() - reached)
         if seen == i32(plan.splits - 1):
             last(group, split)
+            if done is not None:
+                done(group, split)
 
     @flyc.jit
     def after_other(group, split):
         if arrive(ctx, word, counters, group) == i32(plan.splits - 1):
             last(group, split)
+            if done is not None:
+                done(group, split)
         else:
             other(group)
 
@@ -1716,3 +2185,532 @@ def sum_partials_wide(partials, plan, batch: int, token, row, n: int = 8):
     for split in loads[1:]:
         totals = [totals[e] + split[e // 4][e % 4] for e in range(n)]
     return totals
+
+
+WAVEK_DEPTH = 4
+"""Chunks of BF16 weights kept in flight across a Wave-K projection's unrolled tile stream."""
+
+WAVEK_WLDS_ELEMS = WAVES * TILE * XSTRIDE
+"""BF16 elements needed after the resident activation stage for 4 wave-private 16x128 conflict-free
+weight transpose tiles (18 KiB)."""
+
+
+def _wavek_chunk(wave, cpw: int, lc: int, k_rot, rot_pow2: bool):
+    base_c = wave * i32(cpw) + i32(lc)
+    return base_c ^ k_rot if rot_pow2 else base_c
+
+
+def _issue_wavek_chunk(
+    weights,
+    matrix_base,
+    tile_row0,
+    row,
+    chunk,
+    group,
+    r_sub,
+    k_sub,
+    mask,
+    policy,
+    w_lds: bool,
+):
+    if w_lds:
+        return weights.issue_burst(
+            matrix_base, tile_row0, chunk, r_sub, k_sub, mask=mask, policy=policy
+        )
+    return weights.issue(matrix_base, row, chunk, group, mask=mask, policy=policy)
+
+
+def _wlds_operands(page, loaded, w_write_base, w_read_base, w_tile):
+    """Transpose one 16x128 weight chunk from 4x256B burst vectors into MFMA A-operand layout through
+    wave-private conflict-free LDS (``XSTRIDE = 144``)."""
+
+    fx.rocdl.sched_barrier(0)
+    for g in range(4):
+        page.vwrite(
+            w_write_base
+            + fx.get_scalar(fx.crd2idx((i32(0), i32(g * 4), i32(0)), w_tile)),
+            loaded[g],
+        )
+    fx.rocdl.sched_barrier(0)
+    fx.rocdl.s_waitcnt(lgkmcnt=0)
+    fx.rocdl.sched_barrier(0)
+    return [
+        page.vread(
+            w_read_base
+            + fx.get_scalar(fx.crd2idx((i32(0), i32(0), i32(KSTEP * m)), w_tile)),
+            8,
+        )
+        for m in range(SLICES)
+    ]
+
+
+def wavek_preload(
+    ctx,
+    weights,
+    matrix_base,
+    rows: int,
+    k: int,
+    phase_chunks: int,
+    nti: int,
+    max_chunks: int = WAVEK_DEPTH,
+    slot=None,
+    reuse_b: bool = False,
+    k_rotate: bool = True,
+    policy=None,
+    w_lds: bool = False,
+):
+    """Preload the leading ``min(max_chunks, nti * (phase_chunks // WAVES))`` BF16 weight chunks of this worker's
+    first Wave-K tile group ahead of a grid wait (or an earlier phase)."""
+
+    if rows % TILE or k % (WAVES * CHUNK) or phase_chunks % WAVES:
+        raise ValueError(
+            f"wavek_preload requires rows % {TILE} == 0 and phase_chunks % {WAVES} == 0"
+        )
+    total_tiles = rows // TILE
+    cpw = phase_chunks // WAVES
+    rot_pow2 = k_rotate and (phase_chunks & (phase_chunks - 1)) == 0
+    tid = i32(ctx.tid)
+    wave, lane = fx.idx2crd(
+        tid, fx.make_ordered_layout((WAVES, LANES), order=(1, 0))
+    ).unpack()
+    r_sub, k_sub = fx.idx2crd(
+        lane, fx.make_ordered_layout((4, TILE), order=(1, 0))
+    ).unpack()
+    group, row_in_tile = r_sub, k_sub
+    first = ctx.worker if slot is None else slot
+    k_rot = first & i32(phase_chunks - 1) if rot_pow2 else i32(0)
+    n_pre = min(max_chunks, nti * cpw)
+    pol = (
+        (mem.CachePolicy.NT if w_lds else weights.policy) if policy is None else policy
+    )
+    out = []
+    for s in range(n_pre):
+        lc, ti = (s // nti, s % nti) if reuse_b else (s % cpw, s // cpw)
+        u = first * i32(nti) + i32(ti)
+        live = u < i32(total_tiles)
+        c_lds = (
+            (wave * i32(cpw) + i32(lc)) ^ k_rot
+            if rot_pow2
+            else (wave * i32(cpw) + i32(lc))
+        )
+        if w_lds:
+            tile_row0 = i32(live.select(u, i32(0)) * i32(TILE))
+            out.append(
+                weights.issue_burst(
+                    matrix_base, tile_row0, c_lds, r_sub, k_sub, mask=live, policy=pol
+                )
+            )
+        else:
+            row = i32(live.select(u, i32(0)) * i32(TILE) + row_in_tile)
+            out.append(
+                weights.issue(matrix_base, row, c_lds, group, mask=live, policy=pol)
+            )
+    return out
+
+
+@flyc.jit
+def _wavek_pass(
+    ctx,
+    gemm,
+    source,
+    weights,
+    matrix_base,
+    rows: int,
+    k: int,
+    phase_chunks: int,
+    nti: int,
+    pack,
+    epilogue,
+    begin,
+    pending,
+    depth: int,
+    phase_hook,
+    run_hook: bool,
+    k_rotate: bool,
+    policy,
+    w_lds: bool,
+):
+    """One Wave-K pass of ``nti`` adjacent 16-row tiles ``pack * nti + 0 .. nti - 1``: all 4 waves
+    split K across ``kph = (k // CHUNK) // phase_chunks`` K-phases, stage ``x`` once per K-phase into ``gemm.page``,
+    stream all ``cpw * nti`` weight chunks unrolled at pipeline depth ``depth`` (tile-major for ``tiles == 1`` to
+    maximize contiguous 64 KiB DRAM row locality; chunk-major for ``tiles > 1`` to reuse each LDS B-operand read
+    across all ``nti`` tiles), then reduce the 4 waves' partial accumulators through LDS and run ``epilogue`` in
+    parallel across waves ``0 .. nti - 1``. Pack-indexed ``k_rot = pack & (phase_chunks - 1)`` keeps K-accumulation
+    order strictly invariant across grid sizes."""
+
+    total_tiles = rows // TILE
+    total_chunks = k // CHUNK
+    kph = total_chunks // phase_chunks
+    cpw = phase_chunks // WAVES
+    rot_pow2 = k_rotate and (phase_chunks & (phase_chunks - 1)) == 0
+    reuse_b = gemm.tiles > 1 and nti > 1
+    tid = i32(ctx.tid)
+    wave, lane = fx.idx2crd(
+        tid, fx.make_ordered_layout((WAVES, LANES), order=(1, 0))
+    ).unpack()
+    r_sub, k_sub = fx.idx2crd(
+        lane, fx.make_ordered_layout((4, TILE), order=(1, 0))
+    ).unpack()
+    group, row_in_tile = r_sub, k_sub
+    k_rot = pack & i32(phase_chunks - 1) if rot_pow2 else i32(0)
+    u = [pack * i32(nti) + i32(ti) for ti in range(nti)]
+    live = [u[ti] < i32(total_tiles) for ti in range(nti)]
+    tile_row0 = [i32(live[ti].select(u[ti], i32(0)) * i32(TILE)) for ti in range(nti)]
+    row = [tile_row0[ti] + row_in_tile for ti in range(nti)]
+    acc = [[zeros4() for _ in range(gemm.tiles)] for _ in range(nti)]
+
+    pol = (
+        (mem.CachePolicy.NT if w_lds else weights.policy) if policy is None else policy
+    )
+    w_lds_off = i32(gemm.batch * resident_stride(phase_chunks))
+    w_tile = fx.make_layout((WAVES, TILE, CHUNK), (TILE * XSTRIDE, XSTRIDE, 1))
+    w_write_base = w_lds_off + fx.get_scalar(
+        fx.crd2idx((wave, r_sub, k_sub * i32(8)), w_tile)
+    )
+    w_read_base = w_lds_off + fx.get_scalar(
+        fx.crd2idx((wave, row_in_tile, group * i32(KGROUP)), w_tile)
+    )
+
+    page_elems = max(
+        2 * gemm.tiles * TILE * XSTRIDE,
+        gemm.batch * resident_stride(phase_chunks) + (WAVEK_WLDS_ELEMS if w_lds else 0),
+    )
+    all_fit = nti <= WAVES and page_elems >= nti * gemm.tiles * WAVES * LANES * 8
+    u_w = pack * i32(nti) + wave
+    w_live = (wave < i32(nti)) & (u_w < i32(total_tiles))
+    top_w = w_live.select(u_w, i32(0)) * i32(TILE)
+    staged = None
+
+    n_steps = nti * cpw
+    init_d = min(depth, n_steps)
+    # Issue epilogue side-loads (e.g. GDN conv taps + history) and optional phase-hook loads two chunks before
+    # the K-phase finishes so their HBM/L2 round trips overlap the tail MFMAs and the wave-reduce barrier.
+    early_begin = all_fit and begin is not None
+    begin_at = max(0, n_steps - 2)
+    split_hook = isinstance(phase_hook, tuple)
+    for ph in fx.range_constexpr(kph):
+        chunk0 = ph * phase_chunks
+        items = gemm.fill_resident(source, i32(chunk0), phase_chunks)
+        pre = list(pending) if (ph == 0 and pending is not None) else []
+        if len(pre) > init_d:
+            raise ValueError(
+                f"_wavek_pass received {len(pre)} pending chunks, exceeding pipeline depth {init_d}"
+            )
+        queue = []
+        for s in fx.range_constexpr(init_d):
+            if s < len(pre):
+                queue.append(pre[s])
+            else:
+                lc, ti = (s // nti, s % nti) if reuse_b else (s % cpw, s // cpw)
+                c_lds = _wavek_chunk(wave, cpw, lc, k_rot, rot_pow2)
+                queue.append(
+                    _issue_wavek_chunk(
+                        weights,
+                        matrix_base,
+                        tile_row0[ti],
+                        row[ti],
+                        i32(chunk0) + c_lds,
+                        group,
+                        r_sub,
+                        k_sub,
+                        live[ti],
+                        pol,
+                        w_lds,
+                    )
+                )
+        gemm.put_resident(items, source, phase_chunks)
+        fx.barrier()
+        hook_state = None
+        if fx.const_expr(reuse_b):
+            for lc in fx.range_constexpr(cpw):
+                if fx.const_expr(lc == cpw - 1):
+                    if fx.const_expr(early_begin and ph == kph - 1):
+                        staged = begin(
+                            w_live.select(u_w, i32(0)), top_w, lane, live=w_live
+                        )
+                    if fx.const_expr(split_hook and run_hook):
+                        hook_state = phase_hook[0](ph, chunk0, phase_chunks)
+                for ti in fx.range_constexpr(nti):
+                    s = lc * nti + ti
+                    if fx.const_expr(s + init_d < n_steps):
+                        ns = s + init_d
+                        lc_n, ti_n = ns // nti, ns % nti
+                        c_next = _wavek_chunk(wave, cpw, lc_n, k_rot, rot_pow2)
+                        queue.append(
+                            _issue_wavek_chunk(
+                                weights,
+                                matrix_base,
+                                tile_row0[ti_n],
+                                row[ti_n],
+                                i32(chunk0) + c_next,
+                                group,
+                                r_sub,
+                                k_sub,
+                                live[ti_n],
+                                pol,
+                                w_lds,
+                            )
+                        )
+                c_lds = _wavek_chunk(wave, cpw, lc, k_rot, rot_pow2)
+                if fx.const_expr(w_lds):
+                    b_tiles = [
+                        gemm.operands_resident(c_lds, phase_chunks, t, weights)
+                        for t in range(gemm.tiles)
+                    ]
+                    for ti in fx.range_constexpr(nti):
+                        a_ops = _wlds_operands(
+                            gemm.page,
+                            queue[lc * nti + ti],
+                            w_write_base,
+                            w_read_base,
+                            w_tile,
+                        )
+                        for t in fx.range_constexpr(gemm.tiles):
+                            for m in fx.range_constexpr(SLICES):
+                                acc[ti][t] = mma(a_ops[m], b_tiles[t][m], acc[ti][t])
+                        fx.rocdl.sched_barrier(0)
+                else:
+                    a_tiles = [
+                        weights.operands(queue[lc * nti + ti]) for ti in range(nti)
+                    ]
+                    ops = gemm.operands_resident(c_lds, phase_chunks, 0, weights)
+                    for t in fx.range_constexpr(gemm.tiles):
+                        ahead = (
+                            gemm.operands_resident(c_lds, phase_chunks, t + 1, weights)
+                            if t + 1 < gemm.tiles
+                            else None
+                        )
+                        for m in fx.range_constexpr(SLICES):
+                            for ti in fx.range_constexpr(nti):
+                                acc[ti][t] = mma(a_tiles[ti][m], ops[m], acc[ti][t])
+                        ops = ahead
+        else:
+            for s in fx.range_constexpr(n_steps):
+                if fx.const_expr(s == begin_at):
+                    if fx.const_expr(early_begin and ph == kph - 1):
+                        staged = begin(
+                            w_live.select(u_w, i32(0)), top_w, lane, live=w_live
+                        )
+                    if fx.const_expr(split_hook and run_hook):
+                        hook_state = phase_hook[0](ph, chunk0, phase_chunks)
+                if fx.const_expr(s + init_d < n_steps):
+                    ns = s + init_d
+                    ti_n, lc_n = ns // cpw, ns % cpw
+                    c_next = _wavek_chunk(wave, cpw, lc_n, k_rot, rot_pow2)
+                    queue.append(
+                        _issue_wavek_chunk(
+                            weights,
+                            matrix_base,
+                            tile_row0[ti_n],
+                            row[ti_n],
+                            i32(chunk0) + c_next,
+                            group,
+                            r_sub,
+                            k_sub,
+                            live[ti_n],
+                            pol,
+                            w_lds,
+                        )
+                    )
+                ti, lc = s // cpw, s % cpw
+                c_lds = _wavek_chunk(wave, cpw, lc, k_rot, rot_pow2)
+                if fx.const_expr(w_lds):
+                    a_ops = _wlds_operands(
+                        gemm.page, queue[s], w_write_base, w_read_base, w_tile
+                    )
+                    ops = gemm.operands_resident(c_lds, phase_chunks, 0, weights)
+                    for t in fx.range_constexpr(gemm.tiles):
+                        ahead = (
+                            gemm.operands_resident(c_lds, phase_chunks, t + 1, weights)
+                            if t + 1 < gemm.tiles
+                            else None
+                        )
+                        for m in fx.range_constexpr(SLICES):
+                            acc[ti][t] = mma(a_ops[m], ops[m], acc[ti][t])
+                        ops = ahead
+                    fx.rocdl.sched_barrier(0)
+                else:
+                    acc[ti] = gemm.multiply_resident(
+                        c_lds, phase_chunks, [queue[s]], [acc[ti]], weights
+                    )[0]
+        if fx.const_expr(phase_hook is not None and run_hook):
+            if fx.const_expr(split_hook):
+                phase_hook[1](ph, chunk0, phase_chunks, hook_state)
+            else:
+                phase_hook(ph, chunk0, phase_chunks)
+        fx.barrier()
+
+    # Reuse ``gemm.page`` (bf16 elements; 8 bf16 = 4 f32 per lane) to reduce the 4 waves' partial accumulators.
+    if fx.const_expr(all_fit):
+        red_layout = fx.make_layout(
+            (nti, gemm.tiles, WAVES, LANES),
+            (gemm.tiles * WAVES * LANES * 8, WAVES * LANES * 8, LANES * 8, 8),
+        )
+        for ti in fx.range_constexpr(nti):
+            for t in fx.range_constexpr(gemm.tiles):
+                idx = fx.get_scalar(
+                    fx.crd2idx((i32(ti), i32(t), wave, lane), red_layout)
+                )
+                gemm.page.vwrite(idx, acc[ti][t].bitcast(fx.BFloat16))
+        fx.barrier()
+        if w_live:
+            reduced = []
+            for t in fx.range_constexpr(gemm.tiles):
+                parts = [
+                    gemm.page.vread(
+                        fx.get_scalar(
+                            fx.crd2idx((wave, i32(t), i32(w), lane), red_layout)
+                        ),
+                        8,
+                    ).bitcast(fx.Float32)
+                    for w in range(WAVES)
+                ]
+                total = [
+                    parts[0][e] + parts[1][e] + parts[2][e] + parts[3][e]
+                    for e in range(4)
+                ]
+                reduced.append(fx.Vector.from_elements(total, dtype=fx.Float32))
+            if fx.const_expr(begin is None):
+                epilogue(u_w, i32(0), u_w * i32(TILE), lane, reduced)
+            else:
+                epilogue(u_w, i32(0), u_w * i32(TILE), lane, reduced, staged)
+        fx.barrier()
+    else:
+        red_tile_layout = fx.make_layout(
+            (gemm.tiles, WAVES, LANES),
+            (WAVES * LANES * 8, LANES * 8, 8),
+        )
+        for ti in fx.range_constexpr(nti):
+            for t in fx.range_constexpr(gemm.tiles):
+                idx = fx.get_scalar(fx.crd2idx((i32(t), wave, lane), red_tile_layout))
+                gemm.page.vwrite(idx, acc[ti][t].bitcast(fx.BFloat16))
+            fx.barrier()
+            if (wave == i32(0)) & live[ti]:
+                staged = (
+                    begin(u[ti], u[ti] * i32(TILE), lane) if begin is not None else None
+                )
+                reduced = []
+                for t in fx.range_constexpr(gemm.tiles):
+                    parts = [
+                        gemm.page.vread(
+                            fx.get_scalar(
+                                fx.crd2idx((i32(t), i32(w), lane), red_tile_layout)
+                            ),
+                            8,
+                        ).bitcast(fx.Float32)
+                        for w in range(WAVES)
+                    ]
+                    total = [
+                        parts[0][e] + parts[1][e] + parts[2][e] + parts[3][e]
+                        for e in range(4)
+                    ]
+                    reduced.append(fx.Vector.from_elements(total, dtype=fx.Float32))
+                if fx.const_expr(begin is None):
+                    epilogue(u[ti], i32(0), u[ti] * i32(TILE), lane, reduced)
+                else:
+                    epilogue(u[ti], i32(0), u[ti] * i32(TILE), lane, reduced, staged)
+            fx.barrier()
+
+
+@flyc.jit
+def wavek_bf16(
+    ctx,
+    page,
+    batch: int,
+    source,
+    weights,
+    matrix_base,
+    rows: int,
+    k: int,
+    phase_chunks: int,
+    nti: int,
+    epilogue,
+    *,
+    begin=None,
+    pending=None,
+    slot=None,
+    depth: int = WAVEK_DEPTH,
+    phase_hook=None,
+    k_rotate: bool = True,
+    policy=None,
+    w_lds: bool = False,
+):
+    """Wave-K BF16 projection: all 4 waves split K across ``phase_chunks``-wide K-phases and compute ``nti``
+    16-row tiles per pass on every worker, reading canonical zero-copy row-major BF16 weights."""
+
+    if (
+        rows % TILE
+        or k % (WAVES * CHUNK)
+        or phase_chunks % WAVES
+        or (k // CHUNK) % phase_chunks
+    ):
+        raise ValueError(
+            f"wavek_bf16 needs rows % {TILE} == 0 and {WAVES} | phase_chunks | (k // {CHUNK}), "
+            f"got rows={rows}, k={k}, phase_chunks={phase_chunks}"
+        )
+    gemm = Gemm(page, batch, ctx.tid, k, resident=True)
+    total_tiles = rows // TILE
+    total_packs = -(-total_tiles // nti)
+    first = ctx.worker if slot is None else slot
+    start = first
+    if fx.const_expr(pending is not None or phase_hook is not None):
+        # Compute ``start`` ahead of the peeled first pass (same irreducible-loop guard as ``gemm_units``).
+        start = first + ctx.workers
+        if first < i32(total_packs):
+            _wavek_pass(
+                ctx,
+                gemm,
+                source,
+                weights,
+                matrix_base,
+                rows,
+                k,
+                phase_chunks,
+                nti,
+                first,
+                epilogue,
+                begin,
+                pending,
+                depth,
+                phase_hook,
+                True,
+                k_rotate,
+                policy,
+                w_lds,
+            )
+        else:
+            if fx.const_expr(phase_hook is not None):
+                total_chunks = k // CHUNK
+                for ph in fx.range_constexpr(total_chunks // phase_chunks):
+                    chunk0 = ph * phase_chunks
+                    items = gemm.fill_resident(source, i32(chunk0), phase_chunks)
+                    gemm.put_resident(items, source, phase_chunks)
+                    fx.barrier()
+                    if fx.const_expr(isinstance(phase_hook, tuple)):
+                        st = phase_hook[0](ph, chunk0, phase_chunks)
+                        phase_hook[1](ph, chunk0, phase_chunks, st)
+                    else:
+                        phase_hook(ph, chunk0, phase_chunks)
+                    fx.barrier()
+    for pack in range(start, i32(total_packs), ctx.workers):
+        _wavek_pass(
+            ctx,
+            gemm,
+            source,
+            weights,
+            matrix_base,
+            rows,
+            k,
+            phase_chunks,
+            nti,
+            pack,
+            epilogue,
+            begin,
+            None,
+            depth,
+            None,
+            False,
+            k_rotate,
+            policy,
+            w_lds,
+        )

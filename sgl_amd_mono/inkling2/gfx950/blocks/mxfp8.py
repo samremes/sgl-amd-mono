@@ -29,11 +29,11 @@ import flydsl.expr as fx
 from flydsl.expr import math as fly_math
 from flydsl.expr.typing import T
 
-from ... import formats
-from ... import runtime_core as rtm
-from ...blocks import gemv, mem, mx, tiled
-from ...blocks.pipeline import pipelined
-from ...blocks.primitives import LANES, f32, i32
+from .. import formats
+from .. import runtime_core as rtm
+from . import gemv, mem, mx, tiled
+from .pipeline import pipelined
+from .primitives import LANES, f32, i32
 
 
 class _MxMatrix(rtm.TraceInvariant):
@@ -719,3 +719,11 @@ class ShuffledMxGemv(rtm.TraceInvariant):
 
         pipelined(n_steps, eff_depth, issue_k, compute_k)
         return [[self.reduce_rows(a, per_unit) for a in row_accs] for row_accs in accs]
+
+
+__all__ = [
+    "Mxfp8GemvStack",
+    "Mxfp8ShuffledCodec",
+    "Mxfp8ShuffledMx",
+    "ShuffledMxGemv",
+]

@@ -240,7 +240,14 @@ class DecodeInputStager:
                 dst_kv[live_reqs:max_reqs].zero_()
             dst_kv[max_reqs].copy_(self._row_width_i32)
         else:
-            dst_kv = buffers["ink_kv_table"].view(max_reqs, self.kv_table_width)
+            dst_kv_flat = buffers["ink_kv_table"].reshape(-1)
+            need_kv = max_reqs * self.kv_table_width
+            if dst_kv_flat.numel() < need_kv:
+                raise ValueError(
+                    f"ink_kv_table has {dst_kv_flat.numel()} elements, expected at least {need_kv} "
+                    "for direct_req_to_token=False"
+                )
+            dst_kv = dst_kv_flat[:need_kv].view(max_reqs, self.kv_table_width)
             pt = self.kv_page_tokens
             max_avail_pages = (req_to_token.shape[1] + pt - 1) // pt
             cols = min(self.kv_table_width, max_avail_pages)

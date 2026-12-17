@@ -30,6 +30,8 @@ class Element(str, Enum):
     last dimension is ``cols / 2`` bytes."""
     E8M0 = "e8m0"
     """A uint8 scale of 2 ** (byte - 127)."""
+    FP32 = "fp32"
+    """An fp32 scale (per-output-channel PTPC FP8)."""
 
 
 class Layout(str, Enum):
@@ -82,6 +84,12 @@ class Format:
     def scaled(self) -> bool:
         return self.scale is not None
 
+    @property
+    def per_channel(self) -> bool:
+        """One scale per output row (``block == (1, 0)``, whole row shares a scale)."""
+
+        return self.block == (1, 0)
+
 
 BF16 = Format("bf16", Element.BF16)
 FP8_BLOCK128 = Format("fp8_block128", Element.FP8_E4M3, (128, 128), Element.BF16)
@@ -93,6 +101,16 @@ FP8_BLOCK128_SHUFFLED = Format(
     layout=Layout.SHUFFLE_16X16,
 )
 FP8_TENSOR = Format("fp8_tensor", Element.FP8_E4M3, None, Element.BF16)
+FP8_CHANNEL = Format("fp8_channel", Element.FP8_E4M3, (1, 0), Element.FP32)
+"""Row-major E4M3 weights with one fp32 scale per output row (PTPC FP8)."""
+FP8_CHANNEL_SHUFFLED = Format(
+    "fp8_channel_shuffle16",
+    Element.FP8_E4M3,
+    (1, 0),
+    Element.FP32,
+    layout=Layout.SHUFFLE_16X16,
+)
+"""16x16 AITER-preshuffled E4M3 weights with one fp32 scale per output row (vLLM PTPC FP8 on ROCm)."""
 FP8_BLOCK32_E8M0 = Format("fp8_block32_e8m0", Element.FP8_E4M3, (32, 32), Element.E8M0)
 """DeepSeek-V4's dense weights (``weight_block_size [32, 32]``, ``scale_fmt ue8m0``): the scale of a block is the
 smallest power of two that keeps its amax within the e4m3 range."""
@@ -126,6 +144,8 @@ def scale_shape(fmt: Format, shape: tuple[int, ...]) -> tuple[int, ...]:
     if fmt.block is None:
         return (1,)
     rows, cols = shape[-2:]
+    if fmt.per_channel:
+        return (*shape[:-2], rows, 1)
     br, bc = fmt.block
     if rows % br or cols % bc:
         raise ValueError(

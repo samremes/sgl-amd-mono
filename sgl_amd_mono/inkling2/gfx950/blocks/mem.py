@@ -280,7 +280,7 @@ _ROW_KEEP = (0b0101, 0b0110, 0b1100, 0b1000)
 
 def _keeps_high(lane: int, level: int) -> int:
     return (
-        bin(lane & _ROW_KEEP[level]).count("1") & 1 if level < 4 else lane >> level & 1
+        (lane & _ROW_KEEP[level]).bit_count() & 1 if level < 4 else lane >> level & 1
     )
 
 

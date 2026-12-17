@@ -77,6 +77,8 @@ class Codec(rtm.TraceInvariant):
             self.scale_elem = fx.BFloat16
         elif fmt.scale is formats.Element.E8M0:
             self.scale_elem = fx.Uint8
+        elif fmt.scale is formats.Element.FP32:
+            self.scale_elem = fx.Float32
         else:
             raise NotImplementedError(f"no device decoder for {fmt.scale.value} scales")
         self.fmt = fmt
@@ -85,7 +87,8 @@ class Codec(rtm.TraceInvariant):
             raise ValueError(
                 f"{fmt.name}: a lane load must be one 16-byte piece of the shuffled tile"
             )
-        self.block = fmt.block if fmt.scaled else None
+        self.per_channel = fmt.per_channel
+        self.block = fmt.block if (fmt.scaled and not self.per_channel) else None
         self.scale_shuffled = self.shuffled and fmt.element is formats.Element.FP4_E2M1
         self.scale_transposed = fmt.layout is formats.Layout.ROWS_SCALE_T
         """Scales ``[cols / 32, rows]``: a row's next group is ``rows`` bytes on (``scale_index``)."""
@@ -200,11 +203,17 @@ class Codec(rtm.TraceInvariant):
 
 
 class Row:
-    """One weight row: its byte address, its scale row (if blocked) and codec.  ``rows`` is the matrix's, the
-    group stride of transposed scales."""
+    """One weight row: its byte address, its scale row (if blocked), optional per-channel fp32 scale address,
+    and codec.  ``rows`` is the matrix's, the group stride of transposed scales."""
 
-    def __init__(self, base, scale, codec: Codec, rows: int = 0):
-        self.base, self.scale, self.codec, self.rows = base, scale, codec, rows
+    def __init__(self, base, scale, codec: Codec, rows: int = 0, row_scale=None):
+        self.base, self.scale, self.codec, self.rows, self.row_scale = (
+            base,
+            scale,
+            codec,
+            rows,
+            row_scale,
+        )
 
     def load(self, kk):
         """The chunk at logical column ``kk``."""
@@ -269,12 +278,18 @@ class Stack(rtm.TraceInvariant):
         self.base = data if isinstance(data, fx.Int64) else mem.base_i64(data)
         self.scale_base = (
             (scale if isinstance(scale, fx.Int64) else mem.base_i64(scale))
-            if self.codec.block is not None
+            if (self.codec.block is not None or self.codec.per_channel)
             else None
         )
 
     def row(self, matrix, row) -> Row:
         row_bytes = self.codec.row_bytes(self.cols)
+        row_scale = (
+            self.scale_base
+            + (fx.Int64(matrix) * fx.Int64(self.rows) + fx.Int64(row)) * fx.Int64(4)
+            if self.codec.per_channel
+            else None
+        )
         if self.codec.shuffled:
             # The row's first chunk is at ``16 * (row % 16)`` in its tile; the chunks follow at 256 bytes.
             base = (
@@ -291,7 +306,7 @@ class Stack(rtm.TraceInvariant):
                 raise ValueError(
                     f"{self.codec.fmt.name}: shuffled rows with per-row block scales are not read singly"
                 )
-            return Row(base, scale, self.codec)
+            return Row(base, scale, self.codec, row_scale=row_scale)
         base = self.matrix_base(matrix) + fx.Int64(row) * fx.Int64(row_bytes)
         scale = None
         if self.codec.scale_transposed:
@@ -309,12 +324,16 @@ class Stack(rtm.TraceInvariant):
             scale = self.scale_base + srow * fx.Int64(
                 self.cols // bc * self.codec.scale_bytes
             )
-        return Row(base, scale, self.codec)
+        return Row(base, scale, self.codec, row_scale=row_scale)
 
     def lane_row(self, matrix, row) -> LaneRow:
         """``row(matrix, row)`` for a ``row`` that differs between lanes."""
 
         codec = self.codec
+        if codec.per_channel:
+            raise NotImplementedError(
+                f"{codec.fmt.name}: per-channel scales are not supported in lane_row"
+            )
         if codec.shuffled and codec.block is not None and not codec.scale_shuffled:
             raise ValueError(
                 f"{codec.fmt.name}: shuffled rows with per-row block scales are not read singly"
@@ -431,23 +450,33 @@ class _Reader:
         self.scales = (
             None if row.scale is None else [row.load_scale(kk) for kk in self.ks]
         )
+        self.row_scale = (
+            None
+            if row.row_scale is None
+            else fx.Float32(mem.load(row.row_scale, i32(0), fx.Float32, 1))
+        )
 
     def values(self):
         """Raw loads as i32 words: a loop cannot carry fp8 vectors through lowering."""
 
         words = [fx.Vector(r).bitcast(fx.Int32).ir_value() for r in self.raw]
-        return words + [x.ir_value() for x in self.scales or []]
+        out = words + [x.ir_value() for x in self.scales or []]
+        if self.row_scale is not None:
+            out.append(self.row_scale.ir_value())
+        return out
 
     def rebuilt(self, values):
         out = object.__new__(_Reader)
         out.codec, out.ks, out.valid = self.codec, self.ks, self.valid
         n = len(self.raw)
         out.raw = [fx.Vector(v) for v in values[:n]]
+        ns = len(self.scales) if self.scales is not None else 0
         out.scales = (
             None
             if self.scales is None
-            else [self.codec.scale_elem(v) for v in values[n:]]
+            else [self.codec.scale_elem(v) for v in values[n : n + ns]]
         )
+        out.row_scale = None if self.row_scale is None else fx.Float32(values[n + ns])
         return out
 
     def _masked(self, i):
@@ -549,7 +578,13 @@ def finish(pending: Pending, page, x_offsets):
     """``out[r][j] = sum_k W_r[k] * page[x_offsets[j] + k]`` for rows of one codec."""
 
     return [
-        [mem.wave_sum(a) for a in row] for row in partials(pending, page, x_offsets)
+        [
+            mem.wave_sum(a) * r.row_scale
+            if r.row_scale is not None
+            else mem.wave_sum(a)
+            for a in row
+        ]
+        for r, row in zip(pending.readers, partials(pending, page, x_offsets))
     ]
 
 
@@ -582,6 +617,8 @@ def finish_weighted(pending: Pending, page, x_offsets, weights):
             acc = reader.add(
                 acc, i, reader.pairs(i), _page_pairs(page, xo + kk, reader.codec.vec)
             )
+        if reader.row_scale is not None:
+            acc = acc * reader.row_scale
         total = fly_math.fma(acc, w, total)
     return mem.wave_sum(total)
 

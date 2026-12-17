@@ -124,9 +124,11 @@ class WorkerWord(IntEnum):
     """``MAX_XCDS`` words: each XCD's resident worker count from startup."""
     XCD_WORKER = XCD_COUNT_BASE + MAX_XCDS
     """The phase-local XCD-round-robin slot (``WorkerCtx.xcd_worker``)."""
+    IOD_PARITY = XCD_WORKER + 1
+    """Ping-pong parity (0 or 1) for model-declared persistent IOD-local flags."""
 
 
-IOD_SEL_WORD = int(WorkerWord.XCD_WORKER) + 1
+IOD_SEL_WORD = int(WorkerWord.IOD_PARITY) + 1
 """With ``IOD_SYNC``: the sync-word copy homed on this worker's IOD."""
 
 CONTROL_WORDS = IOD_SEL_WORD + (1 if IOD_SYNC else 0)
@@ -1020,7 +1022,9 @@ def phase_ctx(ctx):
 
 
 @flyc.jit
-def startup(words, sync, mailbox, worker_map, expected_workers, timeout_ticks):
+def startup(
+    words, sync, mailbox, worker_map, expected_workers, timeout_ticks, iod_parity=None
+):
     """Residency ticket, then XCD-contiguous worker ids.
 
     Every workgroup takes a per-XCD rank and a start ticket, then waits until
@@ -1083,7 +1087,22 @@ def startup(words, sync, mailbox, worker_map, expected_workers, timeout_ticks):
                 memory_order=MONOTONIC,
                 syncscope=AGENT,
             )
-            words[IOD_SEL_WORD] = ((xcd >> fx.Int32(2)) & fx.Int32(1)) ^ flip
+            sel = ((xcd >> fx.Int32(2)) & fx.Int32(1)) ^ flip
+            words[IOD_SEL_WORD] = sel
+            if fx.const_expr(iod_parity is not None):
+                words[WorkerWord.IOD_PARITY] = fx.generic_load(
+                    ptr(
+                        sync,
+                        fx.Int32(IOD_FLAG_BASE + iod_parity)
+                        + sel * fx.Int32(IOD_CHUNK),
+                    ),
+                    memory_order=MONOTONIC,
+                    syncscope=AGENT,
+                )
+            else:
+                words[WorkerWord.IOD_PARITY] = fx.Int32(0)
+        else:
+            words[WorkerWord.IOD_PARITY] = fx.Int32(0)
         words[WorkerWord.EPOCH] = fx.Int32(0)
         words[WorkerWord.ABORTED] = timed_out
         words[WorkerWord.RUNNING] = fx.Int32(1) - timed_out
@@ -1408,6 +1427,34 @@ class Program(TraceInvariant):
         }
         self.preloads = _preload_plan(spec, preloads)
         self.storage = make_storage(spec, self.derived)
+        iod_parities = {
+            getattr(phase.body, "iod_parity", None)
+            for layer in spec.entries
+            for phase in layer.phases
+        }
+        iod_parities.discard(None)
+        if len(iod_parities) > 1:
+            raise ValueError(
+                f"spec declares conflicting iod_parity words: {sorted(iod_parities)}"
+            )
+        self.iod_parity: int | None = next(iter(iod_parities), None)
+        if self.iod_parity is not None and not (0 <= self.iod_parity < IOD_FLAG_WORDS):
+            raise ValueError(
+                f"iod_parity {self.iod_parity} out of range [0, {IOD_FLAG_WORDS})"
+            )
+        self.iod_reset: tuple[tuple[int, int], ...] = tuple(
+            dict.fromkeys(
+                entry
+                for layer in spec.entries
+                for phase in layer.phases
+                for entry in getattr(phase.body, "iod_reset", ())
+            )
+        )
+        for base, count in self.iod_reset:
+            if not (0 <= base and count > 0 and base + count <= IOD_FLAG_WORDS):
+                raise ValueError(
+                    f"iod_reset range ({base}, {count}) out of range [0, {IOD_FLAG_WORDS})"
+                )
         bodies = {phase.body for layer in spec.entries for phase in layer.phases}
         hooks = [
             entry.hook if isinstance(entry, Preload) else entry
@@ -1498,6 +1545,7 @@ class Program(TraceInvariant):
         expected_workers,
         timeout_ticks,
         coherent=True,
+        step_body=None,
         phase_ticks=None,
         peers: "PeerBinding | None" = None,
         table=None,
@@ -1508,6 +1556,10 @@ class Program(TraceInvariant):
         if (peers is not None) != bool(self.derived.peers):
             raise ValueError(
                 "serve_step takes peers exactly when the spec has PEER buffers"
+            )
+        if step_body is not None and peers is not None:
+            raise ValueError(
+                "serve_step takes no step_body for a spec with PEER buffers"
             )
         ctx, sequencer = self._begin(
             rt,
@@ -1525,7 +1577,10 @@ class Program(TraceInvariant):
             step_mode=True,
             table=table,
         )
-        _single_step(sequencer, ctx, rt, step_sequence(sync))
+        if step_body is None:
+            _single_step(sequencer, ctx, rt, step_sequence(sync))
+        else:
+            step_body(sequencer, ctx, rt, step_sequence(sync))
         finish_step(ctx, sync)
         self._check_traced()
 
@@ -1564,7 +1619,15 @@ class Program(TraceInvariant):
             else (table if isinstance(table, fx.Int64) else mem.base_i64(table))
         )
         seed_base = None if table_addr is None else launder(table_addr)
-        ctx = startup(words, sync, mailbox, worker_map, expected_workers, timeout_ticks)
+        ctx = startup(
+            words,
+            sync,
+            mailbox,
+            worker_map,
+            expected_workers,
+            timeout_ticks,
+            self.iod_parity,
+        )
         seed(ctx, bind(rt, seed_base, Handles), runtime_pages)
         fx.barrier()
         peer_table = None
