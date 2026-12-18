@@ -778,6 +778,27 @@ class Inkling2MonoRunner:
         self.peers_by_width = {}
 
 
+def _parallel_compile_order(
+    widths: tuple[int, ...] | list[int], rank: int, tp: int
+) -> list[int]:
+    """Order widths so each TP rank compiles its own slowest widths first, then loads peers' cached widths.
+
+    Sorting largest-first and assigning waves in snake order pairs the smallest Wave-2
+    widths with the ranks that finish Wave 1 earliest, minimizing wall-clock cold compile
+    time and lock contention across ranks.
+    """
+    ordered = sorted(widths, reverse=True)
+    world = max(1, int(tp))
+    r = int(rank) % world
+    own = [
+        w
+        for i, w in enumerate(ordered)
+        if ((i % world) if ((i // world) % 2 == 0) else (world - 1 - (i % world))) == r
+    ]
+    own_set = set(own)
+    return own + [w for w in reversed(ordered) if w not in own_set]
+
+
 def build_inkling2_runner(
     model: Any,
     hf_config: Any,
@@ -1046,8 +1067,7 @@ def build_inkling2_runner(
             direct_req_to_token=kv_direct_req_to_token,
         )
 
-    start = len(widths) * rank // max(1, tp)
-    for w in widths[start:] + widths[:start]:
+    for w in _parallel_compile_order(widths, rank, tp):
         sessions[w].launch = compile_inkling2(
             engines[w],
             cu_lds_bytes=cu_lds_bytes,
@@ -1055,6 +1075,8 @@ def build_inkling2_runner(
             embed_vocab_offset=embed_offset_arg,
             **mode_args[w],
         )
+        if hasattr(sessions[w], "prepare"):
+            sessions[w].prepare()
 
     return Inkling2MonoRunner(
         model=model,

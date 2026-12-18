@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import gc
+import inspect
 import math
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 
@@ -34,6 +36,9 @@ class Inkling2Session:
     bound_buffers: dict[str, torch.Tensor]
     arguments: dict
     tables: list[PointerTables] = field(default_factory=list)
+    _compiled: Any = field(default=None, init=False, repr=False)
+    _compiled_params: tuple[str, ...] = field(default=(), init=False, repr=False)
+    _compiled_source: Any = field(default=None, init=False, repr=False)
 
     @property
     def status(self) -> rtm.ExitStatus:
@@ -94,6 +99,39 @@ class Inkling2Session:
             dst = self.bound_buffers[name]
             dst[: src.numel()].copy_(src.reshape(-1))
 
+    def prepare(self, stream=None) -> None:
+        """Compile ``self.launch`` ahead of first call and cache a trace-free ``CompiledFunction``."""
+        if self.launch is None:
+            raise RuntimeError("Inkling2Session has no compiled launch")
+        if self._compiled is not None and self._compiled_source is self.launch:
+            return
+        self.arguments["stream"] = (
+            torch.cuda.current_stream(self.buffer_table.device)
+            if stream is None
+            else stream
+        )
+        fn = getattr(self.launch, "func", None)
+        if fn is None or not hasattr(self.launch, "_mem_cache"):
+            return
+        import flydsl.compiler as flyc
+
+        params = tuple(inspect.signature(fn).parameters)
+        pos_args = tuple(self.arguments[name] for name in params)
+        try:
+            compiled = flyc.compile(self.launch, *pos_args, compile_only=True)
+        except TypeError:
+            rtm.prepare(self.launch, **self.arguments)
+            return
+        # Eagerly load the GPU code object and collect stale modules now so hipModuleLoad /
+        # hipModuleUnload never run inside a subsequent CUDA graph capture window.
+        keepalive = getattr(compiled, "_keepalive", None)
+        if keepalive is not None and hasattr(keepalive, "_get_func_exe"):
+            keepalive._get_func_exe()
+        gc.collect()
+        self._compiled = compiled
+        self._compiled_params = params
+        self._compiled_source = self.launch
+
     def run(self, stream=None) -> None:
         if self.launch is None:
             raise RuntimeError("Inkling2Session has no compiled launch")
@@ -102,6 +140,22 @@ class Inkling2Session:
             if stream is None
             else stream
         )
+        if self._compiled is not None and self._compiled_source is self.launch:
+            self._compiled(*(self.arguments[name] for name in self._compiled_params))
+            return
+        if (
+            getattr(self.launch, "func", None) is not None
+            and hasattr(self.launch, "_mem_cache")
+            and not (
+                torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+            )
+        ):
+            self.prepare(stream=self.arguments["stream"])
+            if self._compiled is not None and self._compiled_source is self.launch:
+                self._compiled(
+                    *(self.arguments[name] for name in self._compiled_params)
+                )
+                return
         self.launch(**self.arguments)
 
 
