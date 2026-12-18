@@ -2501,6 +2501,16 @@ def _compute_1pass_verify_sconv_tile(
     return fx.Vector.from_elements(y_out, dtype=fx.Float32)
 
 
+def _load_peer_vec8(
+    peer, codec: exchange.LineCodec, rows: int, safe_r, col, peer_two_shot_gpr: int = 0
+):
+    if peer_two_shot_gpr > 0:
+        return exchange.peer_load_ag(
+            peer, codec, rows, [(safe_r, col)], groups_per_rank=peer_two_shot_gpr
+        )[0]()
+    return exchange.peer_sums(peer, codec, rows, [(safe_r, col)])[0]()
+
+
 def _stage1_verify_1pass(
     lds,
     col_cta: fx.Int32,
@@ -2539,6 +2549,7 @@ def _stage1_verify_1pass(
     tile_rows: int = 16,
     delta_peer=None,
     codec: exchange.LineCodec = exchange.LineCodec.BF16,
+    peer_two_shot_gpr: int = 0,
     tap_base: fx.Int64 | None = None,
     tap_write=None,
     tap_slot: fx.Int32 | None = None,
@@ -2676,14 +2687,16 @@ def _stage1_verify_1pass(
                     8,
                     fx.Float32,
                     lambda sr=safe_r: [
-                        exchange.peer_sums(delta_peer, codec, rows, [(sr, col)])[0]()
+                        _load_peer_vec8(
+                            delta_peer, codec, rows, sr, col, peer_two_shot_gpr
+                        )
                     ],
                     lambda: [_zeros_f32_8()],
                 )[0]
             else:
-                x_f32 = exchange.peer_sums(delta_peer, codec, rows, [(safe_r, col)])[
-                    0
-                ]()
+                x_f32 = _load_peer_vec8(
+                    delta_peer, codec, rows, safe_r, col, peer_two_shot_gpr
+                )
         else:
             x_f32 = dl_bf16.to(fx.Float32)
 
@@ -2815,6 +2828,7 @@ def _verify_1pass_run_block(
     out_bases: tuple[fx.Int64, ...] | None,
     delta_peer,
     codec: exchange.LineCodec,
+    peer_two_shot_gpr: int,
     tap_base: fx.Int64 | None,
     tap_write,
     tap_slot: fx.Int32 | None,
@@ -2863,6 +2877,7 @@ def _verify_1pass_run_block(
         tile_rows=tile_rows,
         delta_peer=delta_peer,
         codec=codec,
+        peer_two_shot_gpr=peer_two_shot_gpr,
         tap_base=tap_base,
         tap_write=tap_write,
         tap_slot=tap_slot,
@@ -2977,6 +2992,7 @@ def _fused_verify_attnres_1pass(
     out_bases: tuple[fx.Int64, ...] | None = None,
     delta_peer=None,
     codec: exchange.LineCodec = exchange.LineCodec.BF16,
+    peer_two_shot_gpr: int = 0,
     tap_base: fx.Int64 | None = None,
     tap_write=None,
     tap_slot: fx.Int32 | None = None,
@@ -3089,6 +3105,7 @@ def _fused_verify_attnres_1pass(
                 out_bases=out_bases,
                 delta_peer=delta_peer,
                 codec=codec,
+                peer_two_shot_gpr=peer_two_shot_gpr,
                 tap_base=tap_base,
                 tap_write=tap_write,
                 tap_slot=tap_slot,
@@ -3165,6 +3182,7 @@ def _fused_verify_attnres_1pass(
                     out_bases=out_bases,
                     delta_peer=delta_peer,
                     codec=codec,
+                    peer_two_shot_gpr=peer_two_shot_gpr,
                     tap_base=tap_base,
                     tap_write=tap_write,
                     tap_slot=tap_slot,
@@ -3321,13 +3339,14 @@ def _stage1_xcd_cohort(
     sconv_track_base: fx.Int64 | None,
     delta_peer,
     codec: exchange.LineCodec,
-    tap_base: fx.Int64 | None,
-    tap_write,
-    tap_slot: fx.Int32 | None,
-    tap_total: int,
-    aux_tap_packed: bool,
-    aux_tap_count: int,
-    post_norm_tap: bool,
+    peer_two_shot_gpr: int = 0,
+    tap_base: fx.Int64 | None = None,
+    tap_write=None,
+    tap_slot: fx.Int32 | None = None,
+    tap_total: int = 0,
+    aux_tap_packed: bool = False,
+    aux_tap_count: int = 1,
+    post_norm_tap: bool = False,
     pay_local_r: fx.Int32 | None = None,
 ):
     sc_active = col_live & has_delta
@@ -3425,7 +3444,7 @@ def _stage1_xcd_cohort(
 
     if with_delta:
         dl_f32 = (
-            exchange.peer_sums(delta_peer, codec, rows, [(safe_r, col)])[0]()
+            _load_peer_vec8(delta_peer, codec, rows, safe_r, col, peer_two_shot_gpr)
             if delta_peer is not None
             else dl_bf16.to(fx.Float32)
         )
@@ -3611,6 +3630,7 @@ def _xcd9_run_block(
     out_bases: tuple[fx.Int64, ...] | None,
     delta_peer,
     codec: exchange.LineCodec,
+    peer_two_shot_gpr: int,
     tap_base: fx.Int64 | None,
     tap_write,
     tap_slot: fx.Int32 | None,
@@ -3664,6 +3684,7 @@ def _xcd9_run_block(
             sconv_track_base=sconv_track_base,
             delta_peer=delta_peer,
             codec=codec,
+            peer_two_shot_gpr=peer_two_shot_gpr,
             tap_base=tap_base,
             tap_write=tap_write,
             tap_slot=tap_slot,
@@ -3824,6 +3845,7 @@ def _fused_attnres_xcd9_gram(
     out_bases: tuple[fx.Int64, ...] | None = None,
     delta_peer=None,
     codec: exchange.LineCodec = exchange.LineCodec.BF16,
+    peer_two_shot_gpr: int = 0,
     tap_base: fx.Int64 | None = None,
     tap_write=None,
     tap_slot: fx.Int32 | None = None,
@@ -3984,6 +4006,7 @@ def _fused_attnres_xcd9_gram(
                 out_bases=out_bases,
                 delta_peer=delta_peer,
                 codec=codec,
+                peer_two_shot_gpr=peer_two_shot_gpr,
                 tap_base=tap_base,
                 tap_write=tap_write,
                 tap_slot=tap_slot,
@@ -4084,6 +4107,7 @@ def _fused_attnres_xcd9_gram(
                     out_bases=out_bases,
                     delta_peer=delta_peer,
                     codec=codec,
+                    peer_two_shot_gpr=peer_two_shot_gpr,
                     tap_base=tap_base,
                     tap_write=tap_write,
                     tap_slot=tap_slot,
@@ -4176,6 +4200,7 @@ def _stage1_active(
     g_max: int = 1,
     delta_peer=None,
     codec: exchange.LineCodec = exchange.LineCodec.BF16,
+    peer_two_shot_gpr: int = 0,
     tap_base: fx.Int64 | None = None,
     tap_write=None,
     tap_slot: fx.Int32 | None = None,
@@ -4295,7 +4320,7 @@ def _stage1_active(
 
         if with_delta:
             dl_f32 = (
-                exchange.peer_sums(delta_peer, codec, rows, [(safe_r, col)])[0]()
+                _load_peer_vec8(delta_peer, codec, rows, safe_r, col, peer_two_shot_gpr)
                 if delta_peer is not None
                 else dl_bf16.to(fx.Float32)
             )
@@ -4478,6 +4503,7 @@ def _generic_run_block(
     out_bases: tuple[fx.Int64, ...] | None,
     delta_peer,
     codec: exchange.LineCodec,
+    peer_two_shot_gpr: int,
     tap_base: fx.Int64 | None,
     tap_write,
     tap_slot: fx.Int32 | None,
@@ -4523,6 +4549,7 @@ def _generic_run_block(
         g_max=g_max,
         delta_peer=delta_peer,
         codec=codec,
+        peer_two_shot_gpr=peer_two_shot_gpr,
         tap_base=tap_base,
         tap_write=tap_write,
         tap_slot=tap_slot,
@@ -4639,6 +4666,7 @@ def fused_sconv_attnres_norm(
     out_bases: tuple[fx.Int64, ...] | None = None,
     delta_peer=None,
     codec: exchange.LineCodec = exchange.LineCodec.BF16,
+    peer_two_shot_gpr: int = 0,
     tap_base: fx.Int64 | None = None,
     tap_write=None,
     tap_slot: fx.Int32 | None = None,
@@ -4662,6 +4690,10 @@ def fused_sconv_attnres_norm(
         raise ValueError(f"rows ({rows}) must be in [1, {MAX_ROWS}]")
     if fx.const_expr(q <= 0 or rows % q != 0):
         raise ValueError(f"rows ({rows}) must be a positive multiple of q ({q})")
+    if fx.const_expr(peer_two_shot_gpr < 0):
+        raise ValueError(
+            f"peer_two_shot_gpr ({peer_two_shot_gpr}) must be non-negative"
+        )
     if fx.const_expr(not (rtm.IOD_SYNC and hasattr(rt, "sync"))):
         raise ValueError("fused_sconv_attnres_norm requires IOD_SYNC=1 and rt.sync")
 
@@ -4715,6 +4747,7 @@ def fused_sconv_attnres_norm(
             out_bases=out_bases,
             delta_peer=delta_peer,
             codec=codec,
+            peer_two_shot_gpr=peer_two_shot_gpr,
             tap_base=tap_base,
             tap_write=tap_write,
             tap_slot=tap_slot,
@@ -4770,6 +4803,7 @@ def fused_sconv_attnres_norm(
             out_bases=out_bases,
             delta_peer=delta_peer,
             codec=codec,
+            peer_two_shot_gpr=peer_two_shot_gpr,
             tap_base=tap_base,
             tap_write=tap_write,
             tap_slot=tap_slot,
@@ -4871,6 +4905,7 @@ def fused_sconv_attnres_norm(
                         g_max=1,
                         delta_peer=delta_peer,
                         codec=codec,
+                        peer_two_shot_gpr=peer_two_shot_gpr,
                         tap_base=tap_base,
                         tap_write=tap_write,
                         tap_slot=tap_slot,
@@ -5228,6 +5263,7 @@ def fused_sconv_attnres_norm(
                         g_max=g_max,
                         delta_peer=delta_peer,
                         codec=codec,
+                        peer_two_shot_gpr=peer_two_shot_gpr,
                         tap_base=tap_base,
                         tap_write=tap_write,
                         tap_slot=tap_slot,
@@ -5372,6 +5408,7 @@ def fused_sconv_attnres_norm(
                     out_bases=out_bases,
                     delta_peer=delta_peer,
                     codec=codec,
+                    peer_two_shot_gpr=peer_two_shot_gpr,
                     tap_base=tap_base,
                     tap_write=tap_write,
                     tap_slot=tap_slot,
@@ -5442,6 +5479,7 @@ def _embed_l0_run_block(
     blk_rows: int | None,
     r0: fx.Int32 | None,
     join_round: int | fx.Int32,
+    peer_two_shot_gpr: int = 0,
 ) -> None:
     blk_rows_eff = rows if blk_rows is None else blk_rows
     r0_eff = _i(0) if r0 is None else r0
@@ -5461,7 +5499,9 @@ def _embed_l0_run_block(
             row_live_t = row_t < _i(rows)
             safe_r_t = fx.min(row_t, _i(rows - 1))
             safe_local_r_t = fx.min(local_r_t, _i(blk_rows_eff - 1))
-            emb_t = exchange.peer_sums(embed_peer, codec, rows, [(safe_r_t, col)])[0]()
+            emb_t = _load_peer_vec8(
+                embed_peer, codec, rows, safe_r_t, col, peer_two_shot_gpr
+            )
             sq1 = mem.row_reduce(_dot8(emb_t, emb_t), _add)
             at_sq = (row_live_t & (lane16 == _i(0))).select(
                 col_cta * _i(cta_mstride) + safe_local_r_t, _i(msq_lim)
@@ -5710,10 +5750,15 @@ def embed_peer_norm_l0(
     eps: float,
     signal_x_ready: bool = False,
     codec: exchange.LineCodec = exchange.LineCodec.BF16,
+    peer_two_shot_gpr: int = 0,
 ):
     """Layer-0 TP>1 entry: ``PeerLines(embed) -> EMBED_NORM -> ar_partial -> INPUT_NORM -> out_bases``."""
     if fx.const_expr(rows <= 0 or rows > MAX_ROWS):
         raise ValueError(f"rows ({rows}) must be in [1, {MAX_ROWS}]")
+    if fx.const_expr(peer_two_shot_gpr < 0):
+        raise ValueError(
+            f"peer_two_shot_gpr ({peer_two_shot_gpr}) must be non-negative"
+        )
     if fx.const_expr(not (rtm.IOD_SYNC and hasattr(rt, "sync"))):
         raise ValueError("embed_peer_norm_l0 requires IOD_SYNC=1 and rt.sync")
     na = hidden // COLS
@@ -5798,6 +5843,7 @@ def embed_peer_norm_l0(
                 blk_rows=None,
                 r0=None,
                 join_round=0,
+                peer_two_shot_gpr=peer_two_shot_gpr,
             )
         else:
             single_wave = False
@@ -5847,6 +5893,7 @@ def embed_peer_norm_l0(
                     blk_rows=ROW_BLOCK,
                     r0=r0,
                     join_round=join_round,
+                    peer_two_shot_gpr=peer_two_shot_gpr,
                 )
 
         if fx.const_expr(signal_x_ready):

@@ -61,10 +61,22 @@ class PeerTable(TraceInvariant):
         self.sync = sync
         self.mailbox = mailbox
         self.timeout_ticks = timeout_ticks
-        self.polled = False
+        self._polled_names: set[str] = set()
+        """Exchanges polled in the phase being traced; the sequencer clears it per phase."""
+
+    @property
+    def polled(self) -> bool:
         """Whether the phase being traced has polled an exchange it also writes; the sequencer clears it per
         phase.  A poll of an exchange only earlier phases write waits for pushes that precede every peer's
         polls of this phase, so pushes after it cannot close a cycle."""
+        return bool(self._polled_names)
+
+    @polled.setter
+    def polled(self, value: bool) -> None:
+        if not value:
+            self._polled_names.clear()
+        else:
+            self._polled_names.add("__legacy__")
 
 
 class PeerAccessor(TraceInvariant):
@@ -280,15 +292,31 @@ class PeerLines(TraceInvariant):
             out.append(self._base_for(dst))
         return tuple(out)
 
+    def _mark_polled(self) -> None:
+        if self._writable:
+            if hasattr(self._peers, "_polled_names"):
+                self._peers._polled_names.add(self.name)
+            else:
+                self._peers.polled = True
+
+    def _check_not_polled(self) -> None:
+        if hasattr(self._peers, "_polled_names"):
+            blocked = (self.name in self._peers._polled_names) or (
+                "__legacy__" in self._peers._polled_names
+            )
+        else:
+            blocked = bool(self._peers.polled)
+        if blocked:
+            raise RuntimeError(
+                f"{self.name!r}: a push after a poll in one phase can deadlock across ranks"
+            )
+
     def push(self, dword, value, n, live=None):
         """Store this thread's ``n`` i32 ``value`` at payload dword ``dword`` of this rank's row in every rank's mailbox."""
 
         if not self._writable:
             raise PermissionError(f"phase did not declare a write of {self.name!r}")
-        if self._peers.polled:
-            raise RuntimeError(
-                f"{self.name!r}: a push after a poll in one phase can deadlock across ranks"
-            )
+        self._check_not_polled()
         index = (
             fx.Int32(dword)
             if live is None
@@ -314,10 +342,7 @@ class PeerLines(TraceInvariant):
 
         if not self._writable:
             raise PermissionError(f"phase did not declare a write of {self.name!r}")
-        if self._peers.polled:
-            raise RuntimeError(
-                f"{self.name!r}: a push after a poll in one phase can deadlock across ranks"
-            )
+        self._check_not_polled()
         dst_ok = self._dst_in_range(dst)
         eff_live = (
             live if dst_ok is None else (dst_ok if live is None else (live & dst_ok))
@@ -344,10 +369,7 @@ class PeerLines(TraceInvariant):
 
         if not self._writable:
             raise PermissionError(f"phase did not declare a write of {self.name!r}")
-        if self._peers.polled:
-            raise RuntimeError(
-                f"{self.name!r}: a push after a poll in one phase can deadlock across ranks"
-            )
+        self._check_not_polled()
         if not drained:
             wait_stores()
         index = fx.Int32(self._count) + (
@@ -375,10 +397,7 @@ class PeerLines(TraceInvariant):
 
         if not self._writable:
             raise PermissionError(f"phase did not declare a write of {self.name!r}")
-        if self._peers.polled:
-            raise RuntimeError(
-                f"{self.name!r}: a push after a poll in one phase can deadlock across ranks"
-            )
+        self._check_not_polled()
         if not drained:
             wait_stores()
         dst_ok = self._dst_in_range(dst)
@@ -439,7 +458,7 @@ class PeerLines(TraceInvariant):
     def wait(self, lines):
         """Poll until every rank's flag of each of ``lines`` carries the tag."""
 
-        self._peers.polled |= self._writable
+        self._mark_polled()
         ranks = self._peers.ranks
         locations = tuple((src, line) for line in lines for src in range(ranks))
         gates = peer_wait(self, locations)
@@ -448,7 +467,7 @@ class PeerLines(TraceInvariant):
     def wait_from(self, sources):
         """Poll until each ``(src, line)`` flag carries the tag (``src`` may be static or lane-varying)."""
 
-        self._peers.polled |= self._writable
+        self._mark_polled()
         return list(peer_wait(self, tuple(sources)))
 
     def load(self, src, dword, gate, n):

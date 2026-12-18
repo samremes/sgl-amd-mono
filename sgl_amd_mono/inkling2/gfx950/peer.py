@@ -17,6 +17,7 @@ import ctypes
 
 import torch
 import torch.distributed as dist
+from typing_extensions import Self
 
 from .runtime_core import _hip_runtime
 
@@ -107,7 +108,7 @@ class PeerGroup:
                     addresses[peer] = self._mapped[peer] = self._open(raw)
         self.table = torch.tensor(addresses, dtype=torch.int64, device=self.device)
 
-    def __enter__(self):
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, exc_type, exc, traceback) -> None:

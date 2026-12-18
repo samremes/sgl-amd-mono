@@ -32,8 +32,13 @@ from ...blocks.exchange import (
     LineCodec,
     exchange_count,
     exchange_groups,
+    exchange_groups_per_rank,
     exchange_lines_per_group,
+    publish_line_rs,
     push_line,
+    push_line_rs,
+    reduce_and_broadcast_ag,
+    two_shot_exchange_count,
 )
 from ...blocks.pages import CONTROL, wave_scratch_pages
 from ...blocks.primitives import LANES, THREADS, WAVES, f32, i32
@@ -279,6 +284,124 @@ def _prologue_tp_push(ctx, rt, pages, bufs, *, site, step):
         push_line(peer, codec, line, lane, values, in_capture, in_range)
 
 
+def use_two_shot_exchange(
+    config: Inkling2Config,
+    rows: int,
+    two_shot: bool | None = None,
+) -> bool:
+    """Return whether ``config`` + ``rows`` uses two-shot ``PeerLines`` (RS + AG)."""
+    if type(rows) is not int or rows < 1:
+        raise ValueError(f"rows must be a positive int, got {rows!r}")
+    if two_shot is not None and type(two_shot) is not bool:
+        raise ValueError(f"two_shot must be None or bool, got {two_shot!r}")
+    if two_shot is False:
+        return False
+    groups = exchange_groups(config)
+    if two_shot is True:
+        if config.tp < 2 or groups % config.tp != 0:
+            raise ValueError(
+                f"two-shot exchange requires tp >= 2 and exchange_groups ({groups}) % tp ({config.tp}) == 0"
+            )
+        return True
+    return config.tp >= 4 and rows >= 64 and (groups % config.tp == 0)
+
+
+@flyc.jit
+def _prologue_tp_two_shot(ctx, rt, pages, bufs, *, site, step):
+    """TP>1 two-shot prologue: ``plan_global_splits`` + ``EMBED`` RS push + reduce/AG -> ``moe_ag_peer``."""
+    rows = rt.ink_rows
+    H = rt.ink_hidden
+    hkv = rt.ink_attn_hkv
+    vocab_local = rt.ink_embed_vocab_local
+    vocab_off = rt.ink_embed_vocab_offset
+    sharded = rt.ink_embed_sharded
+    rs_codec = LineCodec(rt.ink_codec)
+    ag_codec = LineCodec(rt.ink_ag_codec)
+    gpr = rt.ink_two_shot_gpr
+
+    if fx.const_expr(rt.ink_has_global):
+        bodies_attn.run_plan_global_splits(
+            ctx,
+            bufs.ink_positions,
+            bufs.ink_global_work,
+            pages.ink_plan_lds,
+            rows,
+            hkv,
+            q_width=rt.ink_attn_q,
+        )
+        fx.barrier()
+
+    peer = bufs.moe_rs_peer
+    lpg = exchange_lines_per_group(rows)
+    total_lines = exchange_groups(H) * lpg
+    embed_base = _u64(ink_engine.weight(rt, WeightKind.EMBED, 0))
+    if fx.const_expr(vocab_off >= 0):
+        lo_id = i32(vocab_off)
+        rank_active = (i32(0) == i32(0)) if sharded else (rt.rank == i32(0))
+    elif fx.const_expr(sharded):
+        lo_id = rt.rank * i32(vocab_local)
+        rank_active = i32(0) == i32(0)
+    else:
+        lo_id = i32(0)
+        rank_active = rt.rank == i32(0)
+    hi_id = lo_id + i32(vocab_local)
+
+    lane = ctx.tid % i32(LANES)
+    stride = ctx.workers * i32(WAVES)
+    for base in range(rtm.spread(ctx, WAVES), i32(total_lines), stride * i32(4)):
+        for k in fx.range_constexpr(4):
+            line = base + i32(k) * stride
+            in_range = line < i32(total_lines)
+            safe_line = in_range.select(line, i32(0))
+            token = (safe_line % i32(lpg)) * i32(EXCH_TOKENS) + lane // i32(8)
+            in_capture = in_range & (token < i32(rows))
+            safe_tok = in_capture.select(token, i32(0))
+            pos = bufs.ink_positions.load(safe_tok)
+            tok_id = bufs.input_ids.load(safe_tok)
+            in_shard = (
+                in_capture
+                & rank_active
+                & (pos >= i32(0))
+                & (tok_id >= lo_id)
+                & (tok_id < hi_id)
+            )
+            local_id = in_shard.select(tok_id - lo_id, i32(0))
+            col = (safe_line // i32(lpg)) * i32(EXCH_COLS) + (lane % i32(8)) * i32(8)
+            row_addr = embed_base + fx.Int64(local_id) * fx.Int64(H * 2)
+            loaded = mem.load(
+                row_addr, col, fx.BFloat16, 8, extent=in_shard.select(i32(H), i32(0))
+            ).to(fx.Float32)
+            values = [in_shard.select(loaded[e], f32(0.0)) for e in range(8)]
+            push_line_rs(
+                peer,
+                rs_codec,
+                line,
+                rows,
+                lane,
+                values,
+                in_capture,
+                line_live=in_range,
+                groups_per_rank=gpr,
+                publish=False,
+            )
+        rtm.wait_stores()
+        for k in fx.range_constexpr(4):
+            line = base + i32(k) * stride
+            publish_line_rs(
+                peer,
+                rows,
+                line,
+                lane,
+                line_live=(line < i32(total_lines)),
+                groups_per_rank=gpr,
+                drained=True,
+            )
+
+    reduce_and_broadcast_ag(
+        ctx, bufs.moe_rs_peer, bufs.moe_ag_peer, rs_codec, ag_codec, rows, gpr
+    )
+
+
 # ---------------------------------------------------------------------------
 # Internal AttnRes dispatch helpers
 # ---------------------------------------------------------------------------
@@ -349,8 +472,11 @@ def _call_attnres(
     tap_args=(None, None, None, 0),
     aux_tap_post_norm: bool = False,
     allow_xcd_gram: bool = True,
+    codec: LineCodec | None = None,
+    peer_two_shot_gpr: int = 0,
 ):
     tap_base, tap_write, tap_slot, tap_total = tap_args
+    eff_codec = LineCodec(rt.ink_codec) if codec is None else LineCodec(codec)
     attnres.fused_sconv_attnres_norm(
         ctx,
         rt,
@@ -388,7 +514,8 @@ def _call_attnres(
         sconv_track_base=sc_track,
         out_bases=out_bases,
         delta_peer=delta_peer,
-        codec=LineCodec(rt.ink_codec),
+        codec=eff_codec,
+        peer_two_shot_gpr=peer_two_shot_gpr,
         tap_base=tap_base,
         tap_write=tap_write,
         tap_slot=tap_slot,
@@ -426,6 +553,14 @@ def _run_ar_pre(
         else (_ubase(bufs.ink_x_q),)
     )
     use_peer = rt.ink_tp > 1
+    use_two_shot = bool(use_peer and rt.ink_two_shot)
+    in_peer = (
+        (bufs.moe_ag_peer_prev if use_two_shot else bufs.moe_peer_prev)
+        if use_peer
+        else None
+    )
+    ag_codec = LineCodec(rt.ink_ag_codec if use_two_shot else rt.ink_codec)
+    gpr = rt.ink_two_shot_gpr if use_two_shot else 0
 
     if fx.const_expr(is_l0 and use_peer):
         attnres.embed_peer_norm_l0(
@@ -435,7 +570,7 @@ def _run_ar_pre(
             bufs.ink_ar_fmb,
             step,
             site,
-            bufs.moe_peer_prev,
+            in_peer,
             _u64(ink_engine.weight(rt, WeightKind.EMBED_NORM, 0)),
             _u64(ink_engine.weight(rt, WeightKind.INPUT_NORM, 0)),
             _ubase(bufs.ar_partial),
@@ -445,7 +580,8 @@ def _run_ar_pre(
             num_queries=num_queries,
             eps=rt.ink_eps,
             signal_x_ready=signal_x_ready,
-            codec=LineCodec(rt.ink_codec),
+            codec=ag_codec,
+            peer_two_shot_gpr=gpr,
         )
         return
 
@@ -488,7 +624,7 @@ def _run_ar_pre(
         with_delta=with_delta,
         signal_x_ready=signal_x_ready,
         out_bases=out_bases,
-        delta_peer=bufs.moe_peer_prev if (with_delta and use_peer) else None,
+        delta_peer=in_peer if (with_delta and use_peer) else None,
         sc_win=_u64(ink_engine.state(rt, StateKind.MLP_SCONV_WINDOW, prev_idx))
         if (with_delta and rt.ink_attn_q > 1)
         else None,
@@ -497,6 +633,8 @@ def _run_ar_pre(
         else None,
         tap_args=_tap_args(rt, bufs, site) if with_delta else (None, None, None, 0),
         allow_xcd_gram=allow_xcd_gram,
+        codec=ag_codec,
+        peer_two_shot_gpr=gpr,
     )
 
 
@@ -513,6 +651,12 @@ def _run_ar_post(
     allow_xcd_gram: bool = True,
 ):
     use_peer = rt.ink_tp > 1
+    use_two_shot = bool(use_peer and rt.ink_two_shot)
+    in_peer = (
+        (bufs.attn_ag_peer if use_two_shot else bufs.attn_peer) if use_peer else None
+    )
+    ag_codec = LineCodec(rt.ink_ag_codec if use_two_shot else rt.ink_codec)
+    gpr = rt.ink_two_shot_gpr if use_two_shot else 0
     slots, bs = rt.ink_ar_slots, rt.ink_ar_block_size
     layer = mem.readfirstlane(fx.Int32(site.position))
     ar_fmb = (
@@ -556,7 +700,7 @@ def _run_ar_post(
         has_delta=i32(1) != i32(0),
         kind="post",
         signal_x_ready=signal_x_ready,
-        delta_peer=bufs.attn_peer if use_peer else None,
+        delta_peer=in_peer,
         sc_win=_u64(ink_engine.state(rt, StateKind.ATTN_SCONV_WINDOW, layer))
         if rt.ink_attn_q > 1
         else None,
@@ -564,6 +708,8 @@ def _run_ar_post(
         if (rt.ink_attn_sconv_track and rt.ink_attn_q == 1)
         else None,
         allow_xcd_gram=allow_xcd_gram,
+        codec=ag_codec,
+        peer_two_shot_gpr=gpr,
     )
 
 
@@ -571,6 +717,14 @@ def _run_ar_post(
 def _epilogue_ar_final(ctx, rt, pages, bufs, *, site, step):
     """Epilogue: prev layer's ``mlp_sconv`` + residual add + ``FINAL_AR_QUERY`` + ``FINAL_NORM`` -> ``ink_final_hidden``."""
     use_peer = rt.ink_tp > 1
+    use_two_shot = bool(use_peer and rt.ink_two_shot)
+    in_peer = (
+        (bufs.moe_ag_peer_prev if use_two_shot else bufs.moe_peer_prev)
+        if use_peer
+        else None
+    )
+    ag_codec = LineCodec(rt.ink_ag_codec if use_two_shot else rt.ink_codec)
+    gpr = rt.ink_two_shot_gpr if use_two_shot else 0
     slots, bs, num_layers = rt.ink_ar_slots, rt.ink_ar_block_size, rt.ink_num_layers
     last_idx = i32(num_layers - 1)
     _call_attnres(
@@ -598,7 +752,7 @@ def _epilogue_ar_final(ctx, rt, pages, bufs, *, site, step):
         bypass=i32(0) != i32(0),
         has_delta=i32(1) != i32(0),
         kind="final",
-        delta_peer=bufs.moe_peer_prev if use_peer else None,
+        delta_peer=in_peer,
         sc_win=_u64(ink_engine.state(rt, StateKind.MLP_SCONV_WINDOW, last_idx))
         if rt.ink_attn_q > 1
         else None,
@@ -607,6 +761,8 @@ def _epilogue_ar_final(ctx, rt, pages, bufs, *, site, step):
         else None,
         tap_args=_tap_args(rt, bufs, site),
         aux_tap_post_norm=rt.ink_aux_tap_final_normed,
+        codec=ag_codec,
+        peer_two_shot_gpr=gpr,
     )
 
 
@@ -1152,6 +1308,299 @@ def _island_b_impl(
 
 
 @flyc.jit
+def _wo_rs_push(ctx, rt, pages, bufs, *, site, step, prefetched=None):
+    rs_codec = LineCodec(rt.ink_codec)
+    gpr = rt.ink_two_shot_gpr
+    rows = rt.ink_rows
+    H = rt.ink_hidden
+    wo_bufs = bufs
+    if fx.const_expr(not hasattr(bufs, "ink_attn_o")):
+        wo_bufs = rtm.Handles(
+            **bufs.__dict__,
+            ink_attn_o=rtm.Accessor(
+                "ink_attn_o",
+                rt.ink_attn_o,
+                Scope.DEVICE,
+                DType.BF16,
+                writable=False,
+                base=0,
+                coherent=True,
+            ),
+        )
+    if fx.const_expr(rows <= bodies_attn.GEMV_MAX_BATCH):
+        bodies_attn.run_attn_wo(
+            ctx,
+            rt,
+            pages,
+            wo_bufs,
+            site=site,
+            step=step,
+            peer=None,
+            signal_iod=True,
+            prefetched=prefetched,
+        )
+        wo_groups = H // tiled.ROWS
+        iod.poll_iod_range(
+            ctx,
+            rt,
+            pages.control,
+            iod.INK_IOD_EXP_DONE_BASE,
+            wo_groups,
+            1,
+            iod.iod_step_pos_tag(step, site, sub_id=3),
+        )
+        lpg = exchange_lines_per_group(rows)
+        total_lines = exchange_groups(H) * lpg
+        lane = ctx.tid % i32(LANES)
+        stride = ctx.workers * i32(WAVES)
+        for base in range(rtm.spread(ctx, WAVES), i32(total_lines), stride * i32(4)):
+            for k in fx.range_constexpr(4):
+                line = base + i32(k) * stride
+                in_range = line < i32(total_lines)
+                safe_line = in_range.select(line, i32(0))
+                tok = (safe_line % i32(lpg)) * i32(EXCH_TOKENS) + lane // i32(8)
+                in_capture = in_range & (tok < i32(rows))
+                safe_tok = in_capture.select(tok, i32(0))
+                col = (safe_line // i32(lpg)) * i32(EXCH_COLS) + (lane % i32(8)) * i32(
+                    8
+                )
+                loaded = bufs.ink_wo_out.vload(safe_tok * i32(H) + col, 8)
+                vals = [in_capture.select(loaded[e], f32(0.0)) for e in range(8)]
+                push_line_rs(
+                    bufs.attn_rs_peer,
+                    rs_codec,
+                    line,
+                    rows,
+                    lane,
+                    vals,
+                    in_capture,
+                    line_live=in_range,
+                    groups_per_rank=gpr,
+                    publish=False,
+                )
+            rtm.wait_stores()
+            for k in fx.range_constexpr(4):
+                line = base + i32(k) * stride
+                publish_line_rs(
+                    bufs.attn_rs_peer,
+                    rows,
+                    line,
+                    lane,
+                    line_live=(line < i32(total_lines)),
+                    groups_per_rank=gpr,
+                    drained=True,
+                )
+        return
+    bodies_attn.run_attn_wo(
+        ctx,
+        rt,
+        pages,
+        wo_bufs,
+        site=site,
+        step=step,
+        peer=bufs.attn_rs_peer,
+        codec=rs_codec,
+        prefetched=prefetched,
+        two_shot_gpr=gpr,
+    )
+
+
+@flyc.jit
+def _wo_reduce_ag(ctx, rt, pages, bufs, *, site, step):
+    reduce_and_broadcast_ag(
+        ctx,
+        bufs.attn_rs_peer,
+        bufs.attn_ag_peer,
+        LineCodec(rt.ink_codec),
+        LineCodec(rt.ink_ag_codec),
+        rt.ink_rows,
+        rt.ink_two_shot_gpr,
+    )
+
+
+@flyc.jit
+def _island_b_post_impl(
+    ctx, rt, pages, bufs, *, site, step, is_mxfp8: bool, fuse_fp4_moe: bool = False
+):
+    allow_post_xcd = _allow_ar_post_xcd_gram(rt.ink_rows)
+    post_xcd9 = attnres.use_xcd9_gram(
+        rows=rt.ink_rows,
+        hidden=rt.ink_hidden,
+        q=rt.ink_attn_q,
+        num_queries=1,
+        allow_xcd_gram=allow_post_xcd,
+    )
+    na = (
+        attnres.xcd9_ctas(rt.ink_rows) if post_xcd9 else (rt.ink_hidden // attnres.COLS)
+    )
+    router_active = -(-rt.ink_experts // WAVES)
+    can_disjoint_router = (
+        (rt.ink_rows <= bodies_moe.GEMV_MAX_BATCH)
+        and rt.ink_signal_route_iod
+        and (na + router_active <= bodies_moe.MAX_ROUTER_UNITS)
+    )
+    use_router_preload = (
+        (rt.ink_rows <= bodies_moe.GEMV_MAX_BATCH)
+        and (na < router_active)
+        and rt.ink_signal_route_iod
+    )
+    if fx.const_expr(can_disjoint_router):
+        wid_b = mem.readfirstlane(fx.Int32(ctx.xcd_worker))
+        if wid_b < i32(na):
+            _run_ar_post(
+                ctx,
+                rt,
+                pages,
+                bufs,
+                site=site,
+                step=step,
+                signal_x_ready=True,
+                allow_xcd_gram=allow_post_xcd,
+            )
+        elif wid_b < i32(na + router_active):
+            r_wid = wid_b - i32(na)
+            pre_r = bodies_moe.preload_router_disjoint(
+                ctx, rt, site=site, r_wid=r_wid, use_nt=True
+            )
+            iod.poll_iod_range(
+                ctx,
+                rt,
+                pages.control,
+                iod.INK_IOD_X_READY_BASE,
+                na,
+                4,
+                attnres.x_ready_tag(step, site, "post"),
+            )
+            bodies_moe.finish_router_ep_disjoint(
+                ctx, rt, pages, bufs, site=site, step=step, r_wid=r_wid, preloaded=pre_r
+            )
+    elif fx.const_expr(use_router_preload):
+        wid_b = mem.readfirstlane(fx.Int32(ctx.xcd_worker))
+        if wid_b < i32(router_active):
+            pre_r = _scf_if_bf16_pending(
+                ctx,
+                wid_b < i32(na),
+                1,
+                rt.ink_hidden,
+                lambda: _run_ar_post(
+                    ctx,
+                    rt,
+                    pages,
+                    bufs,
+                    site=site,
+                    step=step,
+                    signal_x_ready=True,
+                    allow_xcd_gram=allow_post_xcd,
+                ),
+                lambda: bodies_moe.preload_router_first_row(ctx, rt, site=site),
+            )
+            iod.poll_iod_range(
+                ctx,
+                rt,
+                pages.control,
+                iod.INK_IOD_X_READY_BASE,
+                na,
+                4,
+                attnres.x_ready_tag(step, site, "post"),
+            )
+            bodies_moe.moe_router_ep(
+                ctx,
+                rt,
+                pages,
+                bufs,
+                site=site,
+                step=step,
+                preloaded=pre_r,
+                preloaded_from=na,
+            )
+    else:
+        _run_ar_post(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            site=site,
+            step=step,
+            signal_x_ready=True,
+            allow_xcd_gram=allow_post_xcd,
+        )
+        if fx.const_expr(fuse_fp4_moe):
+            plan_r = bodies_moe.router_plan(rt.ink_experts, rt.ink_hidden)
+            m_blocks = (
+                -(-rt.ink_rows // bodies_moe.WIDE_BATCH_TILE)
+                if rt.ink_rows > bodies_moe.WIDE_BATCH_TILE
+                else 1
+            )
+            non_ovl_ctas = max(m_blocks * plan_r.units, rt.ink_rows)
+            can_ovl = (
+                (rt.ink_rows <= bodies_moe.WIDE_BATCH_TILE)
+                and hasattr(bufs, "moe_router_cnt")
+                and hasattr(bufs, "moe_logits")
+                and (plan_r.units + rt.ink_rows <= bodies_moe.MAX_ROUTER_UNITS)
+            )
+            if fx.const_expr(can_ovl):
+                active_router_ctas = (
+                    ctx.workers >= i32(plan_r.units + rt.ink_rows)
+                ).select(i32(plan_r.units + rt.ink_rows), i32(non_ovl_ctas))
+            else:
+                active_router_ctas = i32(non_ovl_ctas)
+            if ctx.worker < active_router_ctas:
+                iod.poll_iod_range(
+                    ctx,
+                    rt,
+                    pages.control,
+                    iod.INK_IOD_X_READY_BASE,
+                    na,
+                    4,
+                    attnres.x_ready_tag(step, site, "post"),
+                )
+        else:
+            iod.poll_iod_range(
+                ctx,
+                rt,
+                pages.control,
+                iod.INK_IOD_X_READY_BASE,
+                na,
+                4,
+                attnres.x_ready_tag(step, site, "post"),
+            )
+        bodies_moe.moe_router_ep(ctx, rt, pages, bufs, site=site, step=step)
+    if fx.const_expr(not fuse_fp4_moe):
+        fx.barrier()
+        bodies_moe.run_moe_up(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            site=site,
+            step=step,
+            use_mxfp8=is_mxfp8,
+            wait_route_iod=True,
+        )
+
+
+@flyc.jit
+def _island_b_post_fp4(ctx, rt, pages, bufs, *, site, step):
+    _island_b_post_impl(
+        ctx, rt, pages, bufs, site=site, step=step, is_mxfp8=False, fuse_fp4_moe=False
+    )
+
+
+@flyc.jit
+def _island_b_post_fp4_fused(ctx, rt, pages, bufs, *, site, step):
+    _island_b_post_impl(
+        ctx, rt, pages, bufs, site=site, step=step, is_mxfp8=False, fuse_fp4_moe=True
+    )
+
+
+@flyc.jit
+def _island_b_post_fp8(ctx, rt, pages, bufs, *, site, step):
+    _island_b_post_impl(
+        ctx, rt, pages, bufs, site=site, step=step, is_mxfp8=True, fuse_fp4_moe=False
+    )
+
+
+@flyc.jit
 def _island_b_fp4(ctx, rt, pages, bufs, *, site, step, prefetched=None):
     _island_b_impl(
         ctx,
@@ -1198,7 +1647,11 @@ def _island_b_fp8(ctx, rt, pages, bufs, *, site, step, prefetched=None):
 
 @flyc.jit
 def _island_c_fp4_fused(ctx, rt, pages, bufs, *, site, step):
-    peer = bufs.moe_peer if rt.ink_tp > 1 else None
+    use_two_shot = bool(rt.ink_tp > 1 and rt.ink_two_shot)
+    peer = (
+        (bufs.moe_rs_peer if use_two_shot else bufs.moe_peer) if rt.ink_tp > 1 else None
+    )
+    gpr = rt.ink_two_shot_gpr if use_two_shot else 0
     fused_bufs = bufs
     if fx.const_expr((not hasattr(bufs, "moe_x8")) or (not hasattr(bufs, "moe_route"))):
         extra = {}
@@ -1233,12 +1686,17 @@ def _island_c_fp4_fused(ctx, rt, pages, bufs, *, site, step):
         peer=peer,
         codec=LineCodec(rt.ink_codec),
         wait_route_iod=True,
+        two_shot_gpr=gpr,
     )
 
 
 @flyc.jit
 def _island_c_fp4(ctx, rt, pages, bufs, *, site, step):
-    peer = bufs.moe_peer if rt.ink_tp > 1 else None
+    use_two_shot = bool(rt.ink_tp > 1 and rt.ink_two_shot)
+    peer = (
+        (bufs.moe_rs_peer if use_two_shot else bufs.moe_peer) if rt.ink_tp > 1 else None
+    )
+    gpr = rt.ink_two_shot_gpr if use_two_shot else 0
     bodies_moe.run_moe_down(
         ctx,
         rt,
@@ -1249,12 +1707,17 @@ def _island_c_fp4(ctx, rt, pages, bufs, *, site, step):
         use_mxfp8=False,
         peer=peer,
         codec=LineCodec(rt.ink_codec),
+        two_shot_gpr=gpr,
     )
 
 
 @flyc.jit
 def _island_c_fp8(ctx, rt, pages, bufs, *, site, step):
-    peer = bufs.moe_peer if rt.ink_tp > 1 else None
+    use_two_shot = bool(rt.ink_tp > 1 and rt.ink_two_shot)
+    peer = (
+        (bufs.moe_rs_peer if use_two_shot else bufs.moe_peer) if rt.ink_tp > 1 else None
+    )
+    gpr = rt.ink_two_shot_gpr if use_two_shot else 0
     bodies_moe.run_moe_down(
         ctx,
         rt,
@@ -1265,6 +1728,20 @@ def _island_c_fp8(ctx, rt, pages, bufs, *, site, step):
         use_mxfp8=True,
         peer=peer,
         codec=LineCodec(rt.ink_codec),
+        two_shot_gpr=gpr,
+    )
+
+
+@flyc.jit
+def _moe_reduce_ag(ctx, rt, pages, bufs, *, site, step):
+    reduce_and_broadcast_ag(
+        ctx,
+        bufs.moe_rs_peer,
+        bufs.moe_ag_peer,
+        LineCodec(rt.ink_codec),
+        LineCodec(rt.ink_ag_codec),
+        rt.ink_rows,
+        rt.ink_two_shot_gpr,
     )
 
 
@@ -1278,8 +1755,11 @@ def make_tape_spec(
     *,
     cu_lds_bytes: int = 163840,
     codec: LineCodec = LineCodec.BF16,
+    ag_codec: LineCodec | None = None,
+    two_shot: bool | None = None,
     peer_capacity_rows: int | None = None,
     peer_codec: LineCodec | None = None,
+    peer_ag_codec: LineCodec | None = None,
     embed_vocab_local: int | None = None,
     embed_vocab_offset: int | None = None,
 ) -> tuple[TapeSpec, dict]:
@@ -1311,15 +1791,29 @@ def make_tape_spec(
             f"peer_capacity_rows must be a positive int, got {peer_capacity_rows!r}"
         )
     codec = LineCodec(codec)
+    eff_ag_codec = codec if ag_codec is None else LineCodec(ag_codec)
     eff_peer_codec = codec if peer_codec is None else LineCodec(peer_codec)
+    if peer_ag_codec is not None:
+        eff_peer_ag_codec = LineCodec(peer_ag_codec)
+    elif peer_codec is not None:
+        eff_peer_ag_codec = eff_peer_codec
+    else:
+        eff_peer_ag_codec = eff_ag_codec
     if LINE_DWORDS[eff_peer_codec] < LINE_DWORDS[codec]:
         raise ValueError(
             f"peer_codec ({eff_peer_codec.value}, {LINE_DWORDS[eff_peer_codec]} dwords/line) is smaller than "
             f"codec ({codec.value}, {LINE_DWORDS[codec]} dwords/line)"
         )
+    if LINE_DWORDS[eff_peer_ag_codec] < LINE_DWORDS[eff_ag_codec]:
+        raise ValueError(
+            f"peer_ag_codec ({eff_peer_ag_codec.value}, {LINE_DWORDS[eff_peer_ag_codec]} dwords/line) is smaller than "
+            f"ag_codec ({eff_ag_codec.value}, {LINE_DWORDS[eff_ag_codec]} dwords/line)"
+        )
     rows = engine.rows
     H = c.hidden_size
     use_peer = c.tp > 1
+    use_two_shot = use_two_shot_exchange(c, rows, two_shot=two_shot)
+    gpr = exchange_groups_per_rank(c, c.tp) if use_two_shot else 0
 
     if embed_vocab_local is None:
         vocab_local = (
@@ -1458,30 +1952,76 @@ def make_tape_spec(
 
     attn_peer = None
     moe_peer = None
+    attn_rs_peer = None
+    attn_ag_peer = None
+    moe_rs_peer = None
+    moe_ag_peer = None
     if use_peer:
         cap_rows = (
             max(rows, peer_capacity_rows) if peer_capacity_rows is not None else rows
         )
-        exch_words = exchange_count(c, cap_rows, eff_peer_codec)
-        line_dw = LINE_DWORDS[eff_peer_codec]
-        attn_peer = Buffer(
-            "attn_peer",
-            DType.I32,
-            Scope.PEER,
-            exch_words,
-            layered=True,
-            lines=True,
-            line_dwords=line_dw,
-        )
-        moe_peer = Buffer(
-            "moe_peer",
-            DType.I32,
-            Scope.PEER,
-            exch_words,
-            layered=True,
-            lines=True,
-            line_dwords=line_dw,
-        )
+        if use_two_shot:
+            rs_words = two_shot_exchange_count(c, cap_rows, c.tp, eff_peer_codec)
+            ag_words = two_shot_exchange_count(c, cap_rows, c.tp, eff_peer_ag_codec)
+            rs_dw = LINE_DWORDS[eff_peer_codec]
+            ag_dw = LINE_DWORDS[eff_peer_ag_codec]
+            attn_rs_peer = Buffer(
+                "attn_rs_peer",
+                DType.I32,
+                Scope.PEER,
+                rs_words,
+                layered=True,
+                lines=True,
+                line_dwords=rs_dw,
+            )
+            attn_ag_peer = Buffer(
+                "attn_ag_peer",
+                DType.I32,
+                Scope.PEER,
+                ag_words,
+                layered=True,
+                lines=True,
+                line_dwords=ag_dw,
+            )
+            moe_rs_peer = Buffer(
+                "moe_rs_peer",
+                DType.I32,
+                Scope.PEER,
+                rs_words,
+                layered=True,
+                lines=True,
+                line_dwords=rs_dw,
+            )
+            moe_ag_peer = Buffer(
+                "moe_ag_peer",
+                DType.I32,
+                Scope.PEER,
+                ag_words,
+                layered=True,
+                lines=True,
+                line_dwords=ag_dw,
+            )
+        else:
+            exch_words = exchange_count(c, cap_rows, eff_peer_codec)
+            line_dw = LINE_DWORDS[eff_peer_codec]
+            attn_peer = Buffer(
+                "attn_peer",
+                DType.I32,
+                Scope.PEER,
+                exch_words,
+                layered=True,
+                lines=True,
+                line_dwords=line_dw,
+            )
+            moe_peer = Buffer(
+                "moe_peer",
+                DType.I32,
+                Scope.PEER,
+                exch_words,
+                layered=True,
+                lines=True,
+                line_dwords=line_dw,
+            )
 
     # Shared LDS pages
     scratch = wave_scratch_pages(WAVES)
@@ -1514,6 +2054,9 @@ def make_tape_spec(
         "ink_eps": float(c.rms_norm_eps),
         "ink_tp": c.tp,
         "ink_codec": codec.value,
+        "ink_ag_codec": eff_ag_codec.value,
+        "ink_two_shot": use_two_shot,
+        "ink_two_shot_gpr": gpr,
         "ink_embed_vocab_local": vocab_local,
         "ink_embed_vocab_offset": vocab_off_const,
         "ink_embed_sharded": embed_sharded,
@@ -1530,10 +2073,24 @@ def make_tape_spec(
     # Prologue
     plan_writes = (global_work,) if has_global else ()
     plan_pages = (bodies_attn.PLAN_GLOBAL_LDS,) if has_global else ()
-    # When head_mode=='none', epilogue ends with ar_final reading moe_peer.prev;
+    # When head_mode=='none', epilogue ends with ar_final reading moe[_ag]_peer.prev;
     # a single Sync.GRID on prologue breaks the loop-carried WAR/RAW seam into L0.
     prologue_sync = Sync.GRID if engine.head_mode == "none" else Sync.NONE
-    if use_peer:
+    if use_peer and use_two_shot:
+        prologue = LayerSpec(
+            "prologue",
+            (
+                Phase(
+                    "embed_push",
+                    _prologue_tp_two_shot,
+                    pages=plan_pages,
+                    reads=(input_ids, positions),
+                    writes=(moe_rs_peer, moe_ag_peer, *plan_writes),
+                    sync_before=prologue_sync,
+                ),
+            ),
+        )
+    elif use_peer:
         prologue = LayerSpec(
             "prologue",
             (
@@ -1628,7 +2185,7 @@ def make_tape_spec(
         if not is_l0 and not use_peer:
             ia_reads.append(moe_out)
         elif use_peer:
-            ia_reads.append(moe_peer.prev)
+            ia_reads.append(moe_ag_peer.prev if use_two_shot else moe_peer.prev)
         ia_writes = [
             ar_fmb,
             *x_out,
@@ -1644,7 +2201,7 @@ def make_tape_spec(
             ia_writes.insert(0, ar_partial)
         if kv_iod_ok:
             ia_writes.extend((attn_o, *p_writes))
-        # On TP>1, Island C only pushed moe_peer (Scope.PEER), and prologue pushed moe_peer
+        # On TP>1, Island C only pushed moe_peer / moe_ag_peer (Scope.PEER), and prologue pushed it
         # (with Sync.GRID separating the prior epilogue); Sync.WORKGROUP suffices unless L0 is global.
         ia_sync = (
             Sync.WORKGROUP if (use_peer and not (is_l0 and is_global)) else Sync.GRID
@@ -1685,96 +2242,190 @@ def make_tape_spec(
         fuse_fp4_moe = (not is_mxfp8) and bodies_moe.can_fuse_fp4_moe(
             c.hidden_size, c.local_inter_dim, rows
         )
-        ib_body = (
-            _island_b_fp8
-            if is_mxfp8
-            else (_island_b_fp4_fused if fuse_fp4_moe else _island_b_fp4)
-        )
-        if fuse_fp4_moe:
-            ib_pages = (
-                CONTROL,
-                wo_stage,
-                word,
-                *ib_ar_lds,
-                m_pages["moe_xs"],
-                m_pages["moe_route_lds"],
+        if use_peer and use_two_shot:
+            wo_gemv_writes = (wo_out,) if rows <= bodies_attn.GEMV_MAX_BATCH else ()
+            phases.append(
+                Phase(
+                    "wo_rs_push",
+                    _wo_rs_push,
+                    pages=(CONTROL, wo_stage, word),
+                    reads=() if fuse_fp4_moe else (attn_o,),
+                    writes=(attn_rs_peer, gemm_part, gemm_cnt, *wo_gemv_writes),
+                    sync_before=Sync.GRID,
+                )
             )
-        else:
-            ib_pages = (
-                CONTROL,
-                wo_stage,
-                word,
-                *ib_ar_lds,
-                m_pages["moe_xs"],
-                m_pages["moe_route_lds"],
-                m_pages["moe_act_lds"],
-                *list_pages,
+            phases.append(
+                Phase(
+                    "wo_reduce_ag",
+                    _wo_reduce_ag,
+                    pages=(),
+                    reads=(attn_rs_peer,),
+                    writes=(attn_ag_peer,),
+                    sync_before=Sync.NONE,
+                )
             )
-        if fuse_fp4_moe and use_peer:
-            # Fused island_b -> island_c (Sync.WORKGROUP) -> next layer's island_a (Sync.WORKGROUP):
-            # attn_o and ar_* are ordered by island_b's Sync.GRID (entry) and attn_peer -> X_READY ->
-            # ROUTE_READY -> moe_peer (exit), and accessed via rt.* inside island_b.
-            ib_reads = [
-                sconv_slot,
-                *sconv_track_r,
-                moe_router_part,
-                moe_logits,
-                attn_peer,
-            ]
-            ib_writes = [
-                attn_peer,
-                gemm_part,
-                gemm_cnt,
-                moe_x,
-                moe_router_part,
-                moe_logits,
-                moe_router_cnt,
-                moe_x8,
-                moe_route,
-            ]
-        else:
-            ib_reads = [
-                attn_o,
-                ar_blocks,
-                ar_partial,
-                ar_fmb,
-                sconv_slot,
-                *sconv_track_r,
-                moe_router_part,
-                moe_logits,
-            ]
-            ib_writes = [
-                gemm_part,
-                gemm_cnt,
-                ar_blocks,
-                ar_partial,
-                ar_fmb,
-                moe_x,
-                moe_router_part,
-                moe_logits,
-                moe_router_cnt,
-                moe_x8,
-                moe_route,
-            ]
-            if not fuse_fp4_moe:
-                ib_writes.append(moe_act8)
-            if use_peer:
-                ib_reads.append(attn_peer)
-                ib_writes.insert(0, attn_peer)
+            ib_post_body = (
+                _island_b_post_fp8
+                if is_mxfp8
+                else (_island_b_post_fp4_fused if fuse_fp4_moe else _island_b_post_fp4)
+            )
+            if fuse_fp4_moe:
+                ib_post_pages = (
+                    CONTROL,
+                    word,
+                    *ib_ar_lds,
+                    m_pages["moe_xs"],
+                    m_pages["moe_route_lds"],
+                )
+                ib_post_reads = (
+                    sconv_slot,
+                    *sconv_track_r,
+                    moe_router_part,
+                    moe_logits,
+                    attn_ag_peer,
+                )
+                ib_post_writes = (
+                    moe_x,
+                    moe_router_part,
+                    moe_logits,
+                    moe_router_cnt,
+                    moe_x8,
+                    moe_route,
+                )
             else:
-                ib_writes.insert(0, wo_out)
-
-        phases.append(
-            Phase(
-                "island_b",
-                ib_body,
-                pages=ib_pages,
-                reads=tuple(ib_reads),
-                writes=tuple(ib_writes),
-                sync_before=Sync.GRID,
+                ib_post_pages = (
+                    CONTROL,
+                    word,
+                    *ib_ar_lds,
+                    m_pages["moe_xs"],
+                    m_pages["moe_route_lds"],
+                    m_pages["moe_act_lds"],
+                    *list_pages,
+                )
+                ib_post_reads = (
+                    ar_blocks,
+                    ar_partial,
+                    ar_fmb,
+                    sconv_slot,
+                    *sconv_track_r,
+                    moe_router_part,
+                    moe_logits,
+                    attn_ag_peer,
+                )
+                ib_post_writes = (
+                    ar_blocks,
+                    ar_partial,
+                    ar_fmb,
+                    moe_x,
+                    moe_router_part,
+                    moe_logits,
+                    moe_router_cnt,
+                    moe_x8,
+                    moe_route,
+                    moe_act8,
+                )
+            phases.append(
+                Phase(
+                    "island_b_post",
+                    ib_post_body,
+                    pages=ib_post_pages,
+                    reads=ib_post_reads,
+                    writes=ib_post_writes,
+                    sync_before=Sync.WORKGROUP,
+                )
             )
-        )
+        else:
+            ib_body = (
+                _island_b_fp8
+                if is_mxfp8
+                else (_island_b_fp4_fused if fuse_fp4_moe else _island_b_fp4)
+            )
+            if fuse_fp4_moe:
+                ib_pages = (
+                    CONTROL,
+                    wo_stage,
+                    word,
+                    *ib_ar_lds,
+                    m_pages["moe_xs"],
+                    m_pages["moe_route_lds"],
+                )
+            else:
+                ib_pages = (
+                    CONTROL,
+                    wo_stage,
+                    word,
+                    *ib_ar_lds,
+                    m_pages["moe_xs"],
+                    m_pages["moe_route_lds"],
+                    m_pages["moe_act_lds"],
+                    *list_pages,
+                )
+            if fuse_fp4_moe and use_peer:
+                # Fused island_b -> island_c (Sync.WORKGROUP) -> next layer's island_a (Sync.WORKGROUP):
+                # attn_o and ar_* are ordered by island_b's Sync.GRID (entry) and attn_peer -> X_READY ->
+                # ROUTE_READY -> moe_peer (exit), and accessed via rt.* inside island_b.
+                ib_reads = [
+                    sconv_slot,
+                    *sconv_track_r,
+                    moe_router_part,
+                    moe_logits,
+                    attn_peer,
+                ]
+                ib_writes = [
+                    attn_peer,
+                    gemm_part,
+                    gemm_cnt,
+                    moe_x,
+                    moe_router_part,
+                    moe_logits,
+                    moe_router_cnt,
+                    moe_x8,
+                    moe_route,
+                ]
+            else:
+                ib_reads = [
+                    attn_o,
+                    ar_blocks,
+                    ar_partial,
+                    ar_fmb,
+                    sconv_slot,
+                    *sconv_track_r,
+                    moe_router_part,
+                    moe_logits,
+                ]
+                ib_writes = [
+                    gemm_part,
+                    gemm_cnt,
+                    ar_blocks,
+                    ar_partial,
+                    ar_fmb,
+                    moe_x,
+                    moe_router_part,
+                    moe_logits,
+                    moe_router_cnt,
+                    moe_x8,
+                    moe_route,
+                ]
+                if not fuse_fp4_moe:
+                    ib_writes.append(moe_act8)
+                if use_peer:
+                    ib_reads.append(attn_peer)
+                    ib_writes.insert(0, attn_peer)
+                else:
+                    ib_writes.insert(0, wo_out)
 
+            phases.append(
+                Phase(
+                    "island_b",
+                    ib_body,
+                    pages=ib_pages,
+                    reads=tuple(ib_reads),
+                    writes=tuple(ib_writes),
+                    sync_before=Sync.GRID,
+                )
+            )
+
+        out_moe_peer = moe_rs_peer if use_two_shot else moe_peer
         if fuse_fp4_moe:
             # Fused mt2_up -> mt2_down behind Sync.WORKGROUP (0 Sync.GRID): awaits
             # INK_IOD_ROUTE_READY_BASE internally, reads moe_x8/moe_route via rt.*, and
@@ -1787,7 +2438,7 @@ def make_tape_spec(
                 *list_pages,
             )
             ic_writes = (
-                (moe_act8, moe_exp_cnt, *exp_ready_bufs, *down_split_bufs, moe_peer)
+                (moe_act8, moe_exp_cnt, *exp_ready_bufs, *down_split_bufs, out_moe_peer)
                 if use_peer
                 else (moe_act8, moe_exp_cnt, *exp_ready_bufs, *down_split_bufs, moe_out)
             )
@@ -1805,7 +2456,7 @@ def make_tape_spec(
             ic_body = _island_c_fp8 if is_mxfp8 else _island_c_fp4
             ic_pages = (m_pages["moe_xs"], m_pages["moe_down_acc"], *list_pages)
             ic_writes = (
-                (moe_peer, *down_split_bufs)
+                (out_moe_peer, *down_split_bufs)
                 if use_peer
                 else (moe_out, *down_split_bufs)
             )
@@ -1817,6 +2468,17 @@ def make_tape_spec(
                     reads=(moe_act8, moe_route),
                     writes=ic_writes,
                     sync_before=Sync.GRID,
+                )
+            )
+        if use_peer and use_two_shot:
+            phases.append(
+                Phase(
+                    "moe_reduce_ag",
+                    _moe_reduce_ag,
+                    pages=(),
+                    reads=(moe_rs_peer,),
+                    writes=(moe_ag_peer,),
+                    sync_before=Sync.NONE,
                 )
             )
 
@@ -1849,7 +2511,9 @@ def make_tape_spec(
                 ar_fmb,
                 sconv_slot,
                 *sconv_track_r,
-                moe_peer.prev if use_peer else moe_out,
+                (moe_ag_peer.prev if use_two_shot else moe_peer.prev)
+                if use_peer
+                else moe_out,
             ),
             writes=(ar_partial, ar_fmb, final_hidden, *epi_tap_w),
             sync_before=Sync.WORKGROUP if use_peer else Sync.GRID,
@@ -1881,7 +2545,13 @@ def make_tape_spec(
         epilogue=epilogue,
         schedule=schedule,
         runtime_pages=(CONTROL, *scratch),
-        metadata={"codec": codec.value, "peer_codec": eff_peer_codec.value},
+        metadata={
+            "codec": codec.value,
+            "ag_codec": eff_ag_codec.value,
+            "peer_codec": eff_peer_codec.value,
+            "peer_ag_codec": eff_peer_ag_codec.value,
+            "two_shot": use_two_shot,
+        },
         ranks=c.tp,
     )
     spec.check()
@@ -1898,8 +2568,11 @@ def compile_inkling2(
     *,
     cu_lds_bytes: int = 163840,
     codec: LineCodec = LineCodec.BF16,
+    ag_codec: LineCodec | None = None,
+    two_shot: bool | None = None,
     peer_capacity_rows: int | None = None,
     peer_codec: LineCodec | None = None,
+    peer_ag_codec: LineCodec | None = None,
     embed_vocab_local: int | None = None,
     embed_vocab_offset: int | None = None,
     trace_phases: bool = False,
@@ -1913,8 +2586,11 @@ def compile_inkling2(
         engine,
         cu_lds_bytes=cu_lds_bytes,
         codec=codec,
+        ag_codec=ag_codec,
+        two_shot=two_shot,
         peer_capacity_rows=peer_capacity_rows,
         peer_codec=peer_codec,
+        peer_ag_codec=peer_ag_codec,
         embed_vocab_local=embed_vocab_local,
         embed_vocab_offset=embed_vocab_offset,
     )
@@ -1924,6 +2600,7 @@ def compile_inkling2(
         _island_b_fp4: bodies_attn.preload_attn_wo_first_row,
         _island_b_fp4_fused: bodies_attn.preload_attn_wo_first_row,
         _island_b_fp8: bodies_attn.preload_attn_wo_first_row,
+        _wo_rs_push: bodies_attn.preload_attn_wo_first_row,
     }
     program = rtm.Program(
         spec,
@@ -2039,4 +2716,5 @@ __all__ = [
     "make_schedule",
     "make_tape_spec",
     "prepare_inkling2",
+    "use_two_shot_exchange",
 ]

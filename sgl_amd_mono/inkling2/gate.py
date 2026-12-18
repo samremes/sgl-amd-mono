@@ -136,8 +136,8 @@ def config_disable_reasons(
         )
 
     # Quick-reduce quantization: ROCm images often export INT8 globally, which degrades Inkling-2 prefill/fallback.
-    # monokernel decode uses PeerLines (lossless BF16 by default; optional INT4/auto via SGLANG_AMD_MONO_INKLING2_INKLING2_ALLREDUCE),
-    # never ROCm QuickReduce on routed steps, so INT4 prefill is safe.
+    # monokernel decode uses PeerLines (lossless 1-shot/2-shot BF16 by default; optional int4 / bf16_int4 / auto via
+    # SGLANG_AMD_MONO_INKLING2_INKLING2_ALLREDUCE), never ROCm QuickReduce on routed steps, so INT4 prefill is safe.
     qr = _norm_str(env.get("ROCM_QUICK_REDUCE_QUANTIZATION", ""))
     if qr not in SAFE_QUICK_REDUCE_VALUES:
         reasons.append(

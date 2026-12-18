@@ -172,12 +172,36 @@ def _fold_pair_val(
     row_stride = total_groups * HEAD_DIM
     if fx.const_expr(rows > TILED_RESIDENT_MAX_BATCH):
         v0, v1 = f32(0.0), f32(0.0)
-        for s in range(i32(0), i32(splits), i32(1)):
-            ld = gemm_part.vload(
-                (s * i32(rows) + b) * i32(row_stride) + group * i32(HEAD_DIM) + d0, 2
-            )
-            v0 = v0 + ld[0]
-            v1 = v1 + ld[1]
+        n_blk = (splits // 4) * 4
+        if fx.const_expr(n_blk > 0):
+            for sb in range(i32(0), i32(n_blk), i32(4)):
+                lds = [
+                    gemm_part.vload(
+                        ((sb + i32(j)) * i32(rows) + b) * i32(row_stride)
+                        + group * i32(HEAD_DIM)
+                        + d0,
+                        2,
+                    )
+                    for j in range(4)
+                ]
+                fx.rocdl.sched_barrier(0)
+                for j in fx.range_constexpr(4):
+                    v0 = v0 + lds[j][0]
+                    v1 = v1 + lds[j][1]
+        if fx.const_expr(splits % 4):
+            lds = [
+                gemm_part.vload(
+                    (i32(n_blk + j) * i32(rows) + b) * i32(row_stride)
+                    + group * i32(HEAD_DIM)
+                    + d0,
+                    2,
+                )
+                for j in range(splits % 4)
+            ]
+            fx.rocdl.sched_barrier(0)
+            for j in fx.range_constexpr(splits % 4):
+                v0 = v0 + lds[j][0]
+                v1 = v1 + lds[j][1]
         return v0, v1
     loads = [
         gemm_part.vload(
@@ -227,12 +251,76 @@ def _fold_vec8_val(
     if fx.const_expr(rows > TILED_RESIDENT_MAX_BATCH):
         v0, v1, v2, v3 = f32(0.0), f32(0.0), f32(0.0), f32(0.0)
         v4, v5, v6, v7 = f32(0.0), f32(0.0), f32(0.0), f32(0.0)
-        for s in range(i32(0), i32(splits), i32(1)):
-            base = (s * i32(rows) + b) * i32(row_stride) + group * i32(HEAD_DIM) + d8
-            lo = gemm_part.vload(base, 4)
-            hi = gemm_part.vload(base + i32(4), 4)
-            v0, v1, v2, v3 = v0 + lo[0], v1 + lo[1], v2 + lo[2], v3 + lo[3]
-            v4, v5, v6, v7 = v4 + hi[0], v5 + hi[1], v6 + hi[2], v7 + hi[3]
+        n_blk = (splits // 4) * 4
+        if fx.const_expr(n_blk > 0):
+            for sb in range(i32(0), i32(n_blk), i32(4)):
+                lo_s = [
+                    gemm_part.vload(
+                        ((sb + i32(j)) * i32(rows) + b) * i32(row_stride)
+                        + group * i32(HEAD_DIM)
+                        + d8,
+                        4,
+                    )
+                    for j in range(4)
+                ]
+                hi_s = [
+                    gemm_part.vload(
+                        ((sb + i32(j)) * i32(rows) + b) * i32(row_stride)
+                        + group * i32(HEAD_DIM)
+                        + d8
+                        + i32(4),
+                        4,
+                    )
+                    for j in range(4)
+                ]
+                fx.rocdl.sched_barrier(0)
+                for j in fx.range_constexpr(4):
+                    v0, v1, v2, v3 = (
+                        v0 + lo_s[j][0],
+                        v1 + lo_s[j][1],
+                        v2 + lo_s[j][2],
+                        v3 + lo_s[j][3],
+                    )
+                    v4, v5, v6, v7 = (
+                        v4 + hi_s[j][0],
+                        v5 + hi_s[j][1],
+                        v6 + hi_s[j][2],
+                        v7 + hi_s[j][3],
+                    )
+        if fx.const_expr(splits % 4):
+            lo_s = [
+                gemm_part.vload(
+                    (i32(n_blk + j) * i32(rows) + b) * i32(row_stride)
+                    + group * i32(HEAD_DIM)
+                    + d8,
+                    4,
+                )
+                for j in range(splits % 4)
+            ]
+            hi_s = [
+                gemm_part.vload(
+                    (i32(n_blk + j) * i32(rows) + b) * i32(row_stride)
+                    + group * i32(HEAD_DIM)
+                    + d8
+                    + i32(4),
+                    4,
+                )
+                for j in range(splits % 4)
+            ]
+            fx.rocdl.sched_barrier(0)
+            for j in fx.range_constexpr(splits % 4):
+                v0, v1, v2, v3 = (
+                    v0 + lo_s[j][0],
+                    v1 + lo_s[j][1],
+                    v2 + lo_s[j][2],
+                    v3 + lo_s[j][3],
+                )
+                v4, v5, v6, v7 = (
+                    v4 + hi_s[j][0],
+                    v5 + hi_s[j][1],
+                    v6 + hi_s[j][2],
+                    v7 + hi_s[j][3],
+                )
         return fx.Vector.from_elements(
             [v0, v1, v2, v3, v4, v5, v6, v7], dtype=fx.Float32
         )
@@ -2679,13 +2767,279 @@ def _attn_proj_prep_gemv(
 
 
 @flyc.jit
-def _wide_side_proj_mfma_block(
-    gemm,
-    weights,
+def _store_wide_acc(
+    bufs,
     stage_f32,
+    acc,
+    m0,
+    group,
+    split,
     wave,
     lane,
+    *,
+    rows: int,
+    m_block: int,
+    tiles: int,
+    row_stride: int,
+    splits: int,
+):
+    if fx.const_expr(splits > 1):
+        for mt in fx.range_constexpr(2):
+            out_r = (
+                group * i32(HEAD_DIM)
+                + (i32(mt * WAVES) + wave) * i32(TILE)
+                + (lane // i32(TILE)) * i32(4)
+            )
+            for t in fx.range_constexpr(tiles):
+                m_local = i32(t * TILE) + lane % i32(TILE)
+                tok = m0 + m_local
+                live_tok = (
+                    (tok < i32(rows)) & (m_local < i32(m_block))
+                    if (t + 1) * TILE > m_block
+                    else (tok < i32(rows))
+                )
+                if live_tok:
+                    bufs.ink_gemm_part.vstore(
+                        (split * i32(rows) + tok) * i32(row_stride) + out_r,
+                        acc[mt][t],
+                        4,
+                    )
+    else:
+        for mt in fx.range_constexpr(2):
+            local_r = (i32(mt * WAVES) + wave) * i32(TILE) + (lane // i32(TILE)) * i32(
+                4
+            )
+            for t in fx.range_constexpr(tiles):
+                m_local = i32(t * TILE) + lane % i32(TILE)
+                live_tok = (
+                    (m0 + m_local < i32(rows)) & (m_local < i32(m_block))
+                    if (t + 1) * TILE > m_block
+                    else (m0 + m_local < i32(rows))
+                )
+                if live_tok:
+                    for e in fx.range_constexpr(4):
+                        stage_f32[m_local * i32(HEAD_DIM) + local_r + i32(e)] = acc[mt][
+                            t
+                        ][e]
+
+
+def _stage_fused_proj(
+    gemm,
+    weights,
     source,
+    w_base,
+    row_tiles,
+    side_w_base,
+    w_side_row,
+    first_chunk,
+    per: int,
+    H: int,
+    m0,
+    k_grp,
+    wave,
+    i,
+):
+    n = i32(per)
+    chunk = first_chunk + (i < n).select(i, n - i32(1))
+    xs = gemm.fill(source, chunk, row0=m0)
+    w_ops = [weights.issue(w_base, row, chunk, gemm.group) for row in row_tiles]
+    s_op = fx.Vector(
+        mem.load(
+            side_w_base,
+            w_side_row * i32(H) + chunk * i32(CHUNK) + k_grp * i32(8) + wave * i32(32),
+            fx.BFloat16,
+            8,
+        )
+    )
+    return xs, w_ops, s_op
+
+
+def _multiply_fused_proj(
+    gemm, weights, buf, w_cur, s_cur, acc_cur, s_acc_cur, s_row, k_grp, wave, tiles: int
+):
+    acc_next = [list(r) for r in acc_cur]
+    s_next = list(s_acc_cur)
+    a_w = [gemm._a_operands(weights, w) for w in w_cur]
+    ops = gemm.operands(buf, 0, weights)
+    for t in range(tiles):
+        b_side = gemm.page.vread(
+            ((buf * i32(tiles) + i32(t)) * i32(TILE) + s_row) * i32(tiled.XSTRIDE)
+            + k_grp * i32(weights.group_k)
+            + wave * i32(weights.slice_k),
+            8,
+        )
+        ahead = gemm.operands(buf, t + 1, weights) if t + 1 < tiles else None
+        gemm._multiply_tile(a_w, ops, acc_next, t)
+        s_next[t] = tiled.mma(s_cur, b_side, s_next[t])
+        ops = ahead
+    return acc_next, s_next
+
+
+def _wide_proj_unrolled(
+    gemm,
+    weights,
+    source,
+    w_base,
+    row_tiles,
+    side_w_base,
+    w_side_row,
+    first_chunk,
+    per: int,
+    H: int,
+    m0,
+    s_row,
+    k_grp,
+    wave,
+    tiles: int,
+    acc,
+    s_acc,
+):
+    depth = min(gemm.depth, per)
+    staged = [
+        _stage_fused_proj(
+            gemm,
+            weights,
+            source,
+            w_base,
+            row_tiles,
+            side_w_base,
+            w_side_row,
+            first_chunk,
+            per,
+            H,
+            m0,
+            k_grp,
+            wave,
+            i32(i),
+        )
+        for i in range(depth)
+    ]
+    gemm.put(i32(0), staged[0][0], source)
+    fx.barrier()
+    for c in range(per):
+        if c + depth < per:
+            staged.append(
+                _stage_fused_proj(
+                    gemm,
+                    weights,
+                    source,
+                    w_base,
+                    row_tiles,
+                    side_w_base,
+                    w_side_row,
+                    first_chunk,
+                    per,
+                    H,
+                    m0,
+                    k_grp,
+                    wave,
+                    i32(c + depth),
+                )
+            )
+        acc, s_acc = _multiply_fused_proj(
+            gemm,
+            weights,
+            i32(c % 2),
+            staged[c][1],
+            staged[c][2],
+            acc,
+            s_acc,
+            s_row,
+            k_grp,
+            wave,
+            tiles,
+        )
+        if c + 1 < per:
+            gemm.put(i32(1 - c % 2), staged[c + 1][0], source)
+        fx.barrier()
+    return acc, s_acc
+
+
+@flyc.jit
+def _wide_proj_loop(
+    gemm,
+    weights,
+    source,
+    w_base,
+    row_tiles,
+    side_w_base,
+    w_side_row,
+    first_chunk,
+    per: int,
+    H: int,
+    m0,
+    s_row,
+    k_grp,
+    wave,
+    tiles: int,
+    acc,
+    s_acc,
+):
+    depth = gemm.depth
+    staged = [
+        _stage_fused_proj(
+            gemm,
+            weights,
+            source,
+            w_base,
+            row_tiles,
+            side_w_base,
+            w_side_row,
+            first_chunk,
+            per,
+            H,
+            m0,
+            k_grp,
+            wave,
+            i32(i),
+        )
+        for i in range(depth)
+    ]
+    w_cur = staged[0][1]
+    s_cur = staged[0][2]
+    gemm.put(i32(0), staged[0][0], source)
+    ring_xs = [st[0] for st in staged[1:]]
+    ring_w = [st[1] for st in staged[1:]]
+    ring_s = [st[2] for st in staged[1:]]
+    fx.barrier()
+    for c in range(i32(0), i32(per), i32(1)):
+        new_xs, new_w, new_s = _stage_fused_proj(
+            gemm,
+            weights,
+            source,
+            w_base,
+            row_tiles,
+            side_w_base,
+            w_side_row,
+            first_chunk,
+            per,
+            H,
+            m0,
+            k_grp,
+            wave,
+            c + i32(depth),
+        )
+        buf = c % i32(2)
+        acc, s_acc = _multiply_fused_proj(
+            gemm, weights, buf, w_cur, s_cur, acc, s_acc, s_row, k_grp, wave, tiles
+        )
+        gemm.put(i32(1) - buf, (ring_xs + [new_xs])[0], source)
+        fx.barrier()
+        w_cur = (ring_w + [new_w])[0]
+        s_cur = (ring_s + [new_s])[0]
+        ring_xs = (ring_xs + [new_xs])[1:]
+        ring_w = (ring_w + [new_w])[1:]
+        ring_s = (ring_s + [new_s])[1:]
+    return acc, s_acc
+
+
+@flyc.jit
+def _wide_proj_gemm_with_side(
+    gemm,
+    weights,
+    source,
+    w_base,
+    row_tiles,
     side_w_base,
     side_row0,
     side_count,
@@ -2701,60 +3055,62 @@ def _wide_side_proj_mfma_block(
     gemm_part,
     side_lds,
     m0,
+    stage_f32,
+    bufs,
+    wave,
+    lane,
+    *,
+    m_block: int,
+    tiles: int,
+    row_stride: int,
 ):
-    """Streamed 4-wave BF16 MFMA side projection for one M-block using ``ink_attn_stage`` (<= 18 KiB)."""
+    """Fused main BF16 MFMA + 4-wave slice-parallel side projection (1 pass over X, pipelined side_w)."""
     s_row = lane % i32(TILE)
     k_grp = lane // i32(TILE)
-    w_row = side_row0 + (s_row < side_count).select(s_row, i32(0))
-    s_acc = tiled.zeros4()
-    c_half = wave // i32(2)
-    t_wave = wave & i32(1)
+    w_side_row = side_row0 + (s_row < side_count).select(s_row, i32(0))
+    acc = [[tiled.zeros4() for _ in range(tiles)] for _ in range(2)]
+    s_acc = [tiled.zeros4() for _ in range(tiles)]
 
-    pairs_end = (per // 2) * 2
-    for c0 in range(i32(0), i32(pairs_end), i32(2)):
-        xs0 = gemm.fill(source, first_chunk + c0, row0=m0)
-        xs1 = gemm.fill(source, first_chunk + c0 + i32(1), row0=m0)
-        gemm.put(i32(0), xs0, source)
-        gemm.put(i32(1), xs1, source)
-        c_idx = first_chunk + c0 + c_half
-        a_c = [
-            fx.Vector(
-                mem.load(
-                    side_w_base,
-                    w_row * i32(H) + c_idx * i32(CHUNK) + k_grp * i32(8) + i32(32 * m),
-                    fx.BFloat16,
-                    8,
-                )
-            )
-            for m in range(4)
-        ]
-        fx.barrier()
-        b_ops = gemm.operands(c_half, t_wave, weights)
-        for m in fx.range_constexpr(4):
-            s_acc = tiled.mma(a_c[m], b_ops[m], s_acc)
-        fx.barrier()
-
-    if fx.const_expr(per % 2 == 1):
-        c_last = first_chunk + i32(per - 1)
-        xs0 = gemm.fill(source, c_last, row0=m0)
-        gemm.put(i32(0), xs0, source)
-        a_last = [
-            fx.Vector(
-                mem.load(
-                    side_w_base,
-                    w_row * i32(H) + c_last * i32(CHUNK) + k_grp * i32(8) + i32(32 * m),
-                    fx.BFloat16,
-                    8,
-                )
-            )
-            for m in range(4)
-        ]
-        fx.barrier()
-        if wave < i32(2):
-            b_ops = gemm.operands(i32(0), t_wave, weights)
-            for m in fx.range_constexpr(4):
-                s_acc = tiled.mma(a_last[m], b_ops[m], s_acc)
-        fx.barrier()
+    if fx.const_expr(per <= tiled.UNROLL):
+        acc, s_acc = _wide_proj_unrolled(
+            gemm,
+            weights,
+            source,
+            w_base,
+            row_tiles,
+            side_w_base,
+            w_side_row,
+            first_chunk,
+            per,
+            H,
+            m0,
+            s_row,
+            k_grp,
+            wave,
+            tiles,
+            acc,
+            s_acc,
+        )
+    else:
+        acc, s_acc = _wide_proj_loop(
+            gemm,
+            weights,
+            source,
+            w_base,
+            row_tiles,
+            side_w_base,
+            w_side_row,
+            first_chunk,
+            per,
+            H,
+            m0,
+            s_row,
+            k_grp,
+            wave,
+            tiles,
+            acc,
+            s_acc,
+        )
 
     red_3d = fx.make_view(
         fx.recast_iter(
@@ -2762,28 +3118,40 @@ def _wide_side_proj_mfma_block(
             gemm.page.ptr,
         ),
         fx.make_layout(
-            (2, TILED_M_BLOCK, SIDE_MAX),
-            (TILED_M_BLOCK * (SIDE_MAX + 1), SIDE_MAX + 1, 1),
+            (WAVES, m_block, SIDE_MAX), (m_block * (SIDE_MAX + 1), SIDE_MAX + 1, 1)
         ),
     )
     side_2d = fx.make_view(
-        side_lds.ptr, fx.make_layout((TILED_M_BLOCK, SIDE_MAX), (SIDE_MAX, 1))
+        side_lds.ptr, fx.make_layout((m_block, SIDE_MAX), (SIDE_MAX, 1))
     )
     if lane < i32(32):
-        m_local = t_wave * i32(TILE) + s_row
-        if (m_local < i32(gemm.m_block)) & (m0 + m_local < i32(rows)):
-            s_base = k_grp * i32(4)
-            for e in fx.range_constexpr(4):
-                red_3d[c_half, m_local, s_base + i32(e)] = s_acc[e]
+        s_base = k_grp * i32(4)
+        for t in fx.range_constexpr(tiles):
+            m_local = i32(t * TILE) + s_row
+            live_tok = (
+                (m_local < i32(m_block)) & (m0 + m_local < i32(rows))
+                if (t + 1) * TILE > m_block
+                else (m0 + m_local < i32(rows))
+            )
+            if live_tok:
+                for e in fx.range_constexpr(4):
+                    red_3d[wave, m_local, s_base + i32(e)] = s_acc[t][e]
     fx.barrier()
-    if (wave < i32(2)) & (lane < i32(32)):
+    if (wave < i32(tiles)) & (lane < i32(32)):
         s_base = k_grp * i32(4)
         m_local = wave * i32(TILE) + s_row
         tok = m0 + m_local
-        if (m_local < i32(gemm.m_block)) & (tok < i32(rows)):
+        live_tok = (
+            (m_local < i32(m_block)) & (tok < i32(rows))
+            if m_block < tiles * TILE
+            else (tok < i32(rows))
+        )
+        if live_tok:
             vals = [
                 red_3d[i32(0), m_local, s_base + i32(e)]
                 + red_3d[i32(1), m_local, s_base + i32(e)]
+                + red_3d[i32(2), m_local, s_base + i32(e)]
+                + red_3d[i32(3), m_local, s_base + i32(e)]
                 for e in range(4)
             ]
             if fx.const_expr(splits > 1):
@@ -2798,6 +3166,62 @@ def _wide_side_proj_mfma_block(
                 for e in fx.range_constexpr(4):
                     side_2d[m_local, s_base + i32(e)] = vals[e]
     fx.barrier()
+    _store_wide_acc(
+        bufs,
+        stage_f32,
+        acc,
+        m0,
+        group,
+        split,
+        wave,
+        lane,
+        rows=rows,
+        m_block=m_block,
+        tiles=tiles,
+        row_stride=row_stride,
+        splits=splits,
+    )
+
+
+@flyc.jit
+def _wide_proj_gemm_no_side(
+    gemm,
+    weights,
+    source,
+    w_base,
+    row_tiles,
+    first_chunk,
+    per: int,
+    m0,
+    stage_f32,
+    bufs,
+    group,
+    split,
+    wave,
+    lane,
+    *,
+    rows: int,
+    m_block: int,
+    tiles: int,
+    row_stride: int,
+    splits: int,
+):
+    acc_ns = gemm.run(source, weights, w_base, row_tiles, first_chunk, per, row0=m0)
+    _store_wide_acc(
+        bufs,
+        stage_f32,
+        acc_ns,
+        m0,
+        group,
+        split,
+        wave,
+        lane,
+        rows=rows,
+        m_block=m_block,
+        tiles=tiles,
+        row_stride=row_stride,
+        splits=splits,
+    )
 
 
 @flyc.jit
@@ -2816,11 +3240,13 @@ def _run_proj_tiled_body(
     wide = rows > TILED_RESIDENT_MAX_BATCH
     resident = (not wide) and (per * 2 <= RESIDENT_MAX_CHUNKS)
     m_block = proj_m_block(rows, q_width)
+    m_blocks = -(-rows // m_block) if wide else 1
     if wide and splits == 1 and q_width > TILED_M_BLOCK:
         raise ValueError(
             f"splits == 1 wide projection requires q_width <= {TILED_M_BLOCK}, got {q_width}"
         )
-    total_units = active_groups * splits
+    total_units = active_groups * m_blocks * splits
+    group_done_base = total_groups * m_blocks
 
     k_end, v_end, q_end, r_end = Hkv, 2 * Hkv, 2 * Hkv + Hq, 2 * Hkv + Hq + r_groups
     side_part_off = splits * rows * total_groups * HEAD_DIM
@@ -2874,13 +3300,20 @@ def _run_proj_tiled_body(
     iod_tag = iod.iod_step_pos_tag(step, site, sub_id=0)
     wid = (
         _rfl(ctx.worker)
-        if include_gate
+        if (wide or include_gate)
         else _rfl(getattr(ctx, "xcd_worker", ctx.worker))
     )
 
     for unit in range(wid, i32(total_units), ctx.workers):
-        group = _rfl(unit % i32(active_groups))
-        split = _rfl(unit // i32(active_groups))
+        if fx.const_expr(wide):
+            m_blk = _rfl(unit % i32(m_blocks))
+            gs = _rfl(unit // i32(m_blocks))
+            split = _rfl(gs // i32(active_groups))
+            group = _rfl(gs % i32(active_groups))
+        else:
+            m_blk = i32(0)
+            group = _rfl(unit % i32(active_groups))
+            split = _rfl(unit // i32(active_groups))
 
         is_k = group < i32(k_end)
         is_v = (group >= i32(k_end)) & (group < i32(v_end))
@@ -3099,122 +3532,109 @@ def _run_proj_tiled_body(
                         iod_tag,
                         ctx.tid,
                     )
-        elif fx.const_expr(splits > 1):
-            row_stride = total_groups * HEAD_DIM
-            for m0 in range(i32(0), i32(rows), i32(m_block)):
-                acc = gemm.run(
-                    _src, weights, w_base, row_tiles, first_chunk, per, row0=m0
-                )
-                for mt in fx.range_constexpr(2):
-                    out_r = (
-                        group * i32(HEAD_DIM)
-                        + (i32(mt * WAVES) + wave) * i32(TILE)
-                        + (lane // i32(TILE)) * i32(4)
-                    )
-                    for t in fx.range_constexpr(gemm.tiles):
-                        m_local = i32(t * TILE) + lane % i32(TILE)
-                        tok = m0 + m_local
-                        live_tok = (
-                            (tok < i32(rows)) & (m_local < i32(m_block))
-                            if (t + 1) * TILE > m_block
-                            else (tok < i32(rows))
-                        )
-                        if live_tok:
-                            bufs.ink_gemm_part.vstore(
-                                (split * i32(rows) + tok) * i32(row_stride) + out_r,
-                                acc[mt][t],
-                                4,
-                            )
-            if has_side:
-                for m0 in range(i32(0), i32(rows), i32(m_block)):
-                    _wide_side_proj_mfma_block(
-                        gemm,
-                        weights,
-                        stage_f32,
-                        wave,
-                        lane,
-                        _src,
-                        side_w,
-                        side_r0,
-                        side_cnt,
-                        first_chunk,
-                        per,
-                        H,
-                        rows,
-                        split,
-                        group,
-                        total_groups,
-                        splits,
-                        side_part_off,
-                        bufs.ink_gemm_part,
-                        pages.ink_side_lds,
-                        m0,
-                    )
-            if tiled.arrive(ctx, pages.arg_idx, bufs.ink_gemm_cnt, group) == i32(
-                splits - 1
-            ):
-                if ctx.tid == i32(0):
-                    bufs.ink_gemm_cnt.store(group, i32(0))
-                _prep_group_epilogue(
-                    ctx, rt, pages, bufs, site, group, stage_f32, is_global=is_global
-                )
-                if fx.const_expr(rt.ink_attn_signal_iod):
-                    iod.signal_iod(
-                        rt.sync,
-                        iod.INK_IOD_KV_READY_BASE,
-                        active_groups * 4,
-                        group * i32(4),
-                        iod_tag,
-                        ctx.tid,
-                    )
         else:
-            for m0 in range(i32(0), i32(rows), i32(m_block)):
-                if has_side:
-                    _wide_side_proj_mfma_block(
-                        gemm,
-                        weights,
-                        stage_f32,
-                        wave,
-                        lane,
-                        _src,
-                        side_w,
-                        side_r0,
-                        side_cnt,
-                        first_chunk,
-                        per,
-                        H,
-                        rows,
-                        split,
-                        group,
-                        total_groups,
-                        splits,
-                        side_part_off,
-                        bufs.ink_gemm_part,
-                        pages.ink_side_lds,
-                        m0,
-                    )
-                acc = gemm.run(
-                    _src, weights, w_base, row_tiles, first_chunk, per, row0=m0
+            row_stride = total_groups * HEAD_DIM
+            m0 = m_blk * i32(m_block)
+            m1 = m0 + i32(m_block)
+            row_hi_blk = (m1 < i32(rows)).select(m1, i32(rows))
+            if has_side:
+                _wide_proj_gemm_with_side(
+                    gemm,
+                    weights,
+                    _src,
+                    w_base,
+                    row_tiles,
+                    side_w,
+                    side_r0,
+                    side_cnt,
+                    first_chunk,
+                    per,
+                    H,
+                    rows,
+                    split,
+                    group,
+                    total_groups,
+                    splits,
+                    side_part_off,
+                    bufs.ink_gemm_part,
+                    pages.ink_side_lds,
+                    m0,
+                    stage_f32,
+                    bufs,
+                    wave,
+                    lane,
+                    m_block=m_block,
+                    tiles=gemm.tiles,
+                    row_stride=row_stride,
                 )
-                for mt in fx.range_constexpr(2):
-                    local_r = (i32(mt * WAVES) + wave) * i32(TILE) + (
-                        lane // i32(TILE)
-                    ) * i32(4)
-                    for t in fx.range_constexpr(gemm.tiles):
-                        m_local = i32(t * TILE) + lane % i32(TILE)
-                        live_tok = (
-                            (m0 + m_local < i32(rows)) & (m_local < i32(m_block))
-                            if (t + 1) * TILE > m_block
-                            else (m0 + m_local < i32(rows))
-                        )
-                        if live_tok:
-                            for e in fx.range_constexpr(4):
-                                stage_f32[
-                                    m_local * i32(HEAD_DIM) + local_r + i32(e)
-                                ] = acc[mt][t][e]
+            else:
+                _wide_proj_gemm_no_side(
+                    gemm,
+                    weights,
+                    _src,
+                    w_base,
+                    row_tiles,
+                    first_chunk,
+                    per,
+                    m0,
+                    stage_f32,
+                    bufs,
+                    group,
+                    split,
+                    wave,
+                    lane,
+                    rows=rows,
+                    m_block=m_block,
+                    tiles=gemm.tiles,
+                    row_stride=row_stride,
+                    splits=splits,
+                )
+
+            group_done_idx = i32(group_done_base) + group
+            if fx.const_expr(splits > 1):
+                cnt_idx = group * i32(m_blocks) + m_blk
+                if tiled.arrive(ctx, pages.arg_idx, bufs.ink_gemm_cnt, cnt_idx) == i32(
+                    splits - 1
+                ):
+                    if ctx.tid == i32(0):
+                        bufs.ink_gemm_cnt.store(cnt_idx, i32(0))
+                    _prep_group_epilogue(
+                        ctx,
+                        rt,
+                        pages,
+                        bufs,
+                        site,
+                        group,
+                        stage_f32,
+                        is_global=is_global,
+                        row_lo=m0,
+                        row_hi=row_hi_blk,
+                    )
+                    if fx.const_expr(rt.ink_attn_signal_iod):
+                        if m_blocks == 1:
+                            iod.signal_iod(
+                                rt.sync,
+                                iod.INK_IOD_KV_READY_BASE,
+                                active_groups * 4,
+                                group * i32(4),
+                                iod_tag,
+                                ctx.tid,
+                            )
+                        elif tiled.arrive(
+                            ctx, pages.arg_idx, bufs.ink_gemm_cnt, group_done_idx
+                        ) == i32(m_blocks - 1):
+                            if ctx.tid == i32(0):
+                                bufs.ink_gemm_cnt.store(group_done_idx, i32(0))
+                            iod.signal_iod(
+                                rt.sync,
+                                iod.INK_IOD_KV_READY_BASE,
+                                active_groups * 4,
+                                group * i32(4),
+                                iod_tag,
+                                ctx.tid,
+                            )
+            else:
                 fx.barrier()
-                m1 = m0 + i32(m_block)
-                row_hi_blk = (m1 < i32(rows)).select(m1, i32(rows))
                 _prep_group_epilogue(
                     ctx,
                     rt,
@@ -3229,15 +3649,29 @@ def _run_proj_tiled_body(
                     stage_row_off=m0,
                 )
                 fx.barrier()
-            if fx.const_expr(rt.ink_attn_signal_iod):
-                iod.signal_iod(
-                    rt.sync,
-                    iod.INK_IOD_KV_READY_BASE,
-                    active_groups * 4,
-                    group * i32(4),
-                    iod_tag,
-                    ctx.tid,
-                )
+                if fx.const_expr(rt.ink_attn_signal_iod):
+                    if m_blocks == 1:
+                        iod.signal_iod(
+                            rt.sync,
+                            iod.INK_IOD_KV_READY_BASE,
+                            active_groups * 4,
+                            group * i32(4),
+                            iod_tag,
+                            ctx.tid,
+                        )
+                    elif tiled.arrive(
+                        ctx, pages.arg_idx, bufs.ink_gemm_cnt, group_done_idx
+                    ) == i32(m_blocks - 1):
+                        if ctx.tid == i32(0):
+                            bufs.ink_gemm_cnt.store(group_done_idx, i32(0))
+                        iod.signal_iod(
+                            rt.sync,
+                            iod.INK_IOD_KV_READY_BASE,
+                            active_groups * 4,
+                            group * i32(4),
+                            iod_tag,
+                            ctx.tid,
+                        )
 
 
 @flyc.jit
@@ -4350,8 +4784,9 @@ def _run_gate_tiled(
     per = chunks // gate_splits
     wide = rows > TILED_RESIDENT_MAX_BATCH
     resident = (not wide) and (per * 2 <= RESIDENT_MAX_CHUNKS)
-    m_block = TILED_M_BLOCK if wide else None
-    gate_units = Hq * gate_splits
+    m_block = proj_m_block(rows, rt.ink_attn_q) if wide else None
+    m_blocks = -(-rows // m_block) if wide else 1
+    gate_units = Hq * m_blocks * gate_splits
 
     wgate_base = _u64(eng.weight(rt, WeightKind.ATTN_GATE, site.position))
     xq_base = _u64(bufs.ink_x_q.address(i32(0)))
@@ -4373,10 +4808,18 @@ def _run_gate_tiled(
         )
 
     row_stride = total_groups * HEAD_DIM
-    cnt_all = i32(total_groups)
+    group_done_base = total_groups * m_blocks
+    cnt_all = i32(group_done_base + total_groups) if wide else i32(total_groups)
     for unit in range(gate_wid, i32(gate_units), gate_workers):
-        g_h = _rfl(unit % i32(Hq))
-        split = _rfl(unit // i32(Hq))
+        if fx.const_expr(wide):
+            m_blk = _rfl(unit % i32(m_blocks))
+            gs = _rfl(unit // i32(m_blocks))
+            split = _rfl(gs // i32(Hq))
+            g_h = _rfl(gs % i32(Hq))
+        else:
+            m_blk = i32(0)
+            g_h = _rfl(unit % i32(Hq))
+            split = _rfl(unit // i32(Hq))
         group = i32(qkvrs_groups) + g_h
         row_tiles = [
             g_h * i32(HEAD_DIM)
@@ -4486,47 +4929,45 @@ def _run_gate_tiled(
                             ctx.tid,
                         )
         else:
-            for m0 in range(i32(0), i32(rows), i32(TILED_M_BLOCK)):
-                acc = gemm.run(
-                    _src, weights, wgate_base, row_tiles, split * i32(per), per, row0=m0
-                )
-                if fx.const_expr(gate_splits > 1):
-                    for mt in fx.range_constexpr(2):
-                        out_r = (
-                            group * i32(HEAD_DIM)
-                            + (i32(mt * WAVES) + wave) * i32(TILE)
-                            + (lane // i32(TILE)) * i32(4)
-                        )
-                        for t in fx.range_constexpr(gemm.tiles):
-                            tok = m0 + i32(t * TILE) + lane % i32(TILE)
-                            if tok < i32(rows):
-                                bufs.ink_gemm_part.vstore(
-                                    (split * i32(rows) + tok) * i32(row_stride) + out_r,
-                                    acc[mt][t],
-                                    4,
-                                )
-                else:
-                    for mt in fx.range_constexpr(2):
-                        local_r = (i32(mt * WAVES) + wave) * i32(TILE) + (
-                            lane // i32(TILE)
-                        ) * i32(4)
-                        for t in fx.range_constexpr(gemm.tiles):
-                            tok = m0 + i32(t * TILE) + lane % i32(TILE)
-                            if tok < i32(rows):
-                                bufs.ink_gate.vstore(
-                                    (tok * i32(Hq) + g_h) * i32(HEAD_DIM) + local_r,
-                                    acc[mt][t],
-                                    4,
-                                )
-
+            m0 = m_blk * i32(m_block)
+            m1 = m0 + i32(m_block)
+            row_hi_blk = (m1 < i32(rows)).select(m1, i32(rows))
+            acc = gemm.run(
+                _src, weights, wgate_base, row_tiles, split * i32(per), per, row0=m0
+            )
             if fx.const_expr(gate_splits > 1):
-                seen = tiled.arrive(ctx, pages.arg_idx, bufs.ink_gemm_cnt, group)
+                for mt in fx.range_constexpr(2):
+                    out_r = (
+                        group * i32(HEAD_DIM)
+                        + (i32(mt * WAVES) + wave) * i32(TILE)
+                        + (lane // i32(TILE)) * i32(4)
+                    )
+                    for t in fx.range_constexpr(gemm.tiles):
+                        m_local = i32(t * TILE) + lane % i32(TILE)
+                        tok = m0 + m_local
+                        live_tok = (
+                            (tok < i32(rows)) & (m_local < i32(m_block))
+                            if (t + 1) * TILE > m_block
+                            else (tok < i32(rows))
+                        )
+                        if live_tok:
+                            bufs.ink_gemm_part.vstore(
+                                (split * i32(rows) + tok) * i32(row_stride) + out_r,
+                                acc[mt][t],
+                                4,
+                            )
+                cnt_idx = group * i32(m_blocks) + m_blk
+                seen = tiled.arrive(ctx, pages.arg_idx, bufs.ink_gemm_cnt, cnt_idx)
                 if seen == i32(gate_splits - 1):
                     if ctx.tid == i32(0):
-                        bufs.ink_gemm_cnt.store(group, i32(0))
-                    for b_it in range(i32(0), i32(-(-rows // WAVES)), i32(1)):
+                        bufs.ink_gemm_cnt.store(cnt_idx, i32(0))
+                    for b_it in range(
+                        m0 // i32(WAVES),
+                        (row_hi_blk + i32(WAVES - 1)) // i32(WAVES),
+                        i32(1),
+                    ):
                         b = b_it * i32(WAVES) + wave
-                        if b < i32(rows):
+                        if (b >= m0) & (b < row_hi_blk):
                             v0, v1 = _fold_pair_val(
                                 bufs.ink_gemm_part,
                                 None,
@@ -4543,6 +4984,64 @@ def _run_gate_tiled(
                                 fx.Vector.from_elements([v0, v1], fx.Float32),
                                 2,
                             )
+                    group_done_idx = i32(group_done_base) + group
+                    if (m_blocks == 1) or (
+                        tiled.arrive(
+                            ctx, pages.arg_idx, bufs.ink_gemm_cnt, group_done_idx
+                        )
+                        == i32(m_blocks - 1)
+                    ):
+                        if (m_blocks > 1) & (ctx.tid == i32(0)):
+                            bufs.ink_gemm_cnt.store(group_done_idx, i32(0))
+                        if fx.const_expr(Hq <= 16):
+                            iod.signal_iod(
+                                rt.sync,
+                                iod.INK_IOD_HEAD_DONE_BASE,
+                                Hq * 4,
+                                g_h * i32(4),
+                                gate_tag,
+                                ctx.tid,
+                            )
+                        else:
+                            if tiled.arrive(
+                                ctx, pages.arg_idx, bufs.ink_gemm_cnt, cnt_all
+                            ) == i32(Hq - 1):
+                                if ctx.tid == i32(0):
+                                    bufs.ink_gemm_cnt.store(cnt_all, i32(0))
+                                iod.signal_iod(
+                                    rt.sync,
+                                    iod.INK_IOD_HEAD_DONE_BASE,
+                                    4,
+                                    i32(0),
+                                    gate_tag,
+                                    ctx.tid,
+                                )
+            else:
+                for mt in fx.range_constexpr(2):
+                    local_r = (i32(mt * WAVES) + wave) * i32(TILE) + (
+                        lane // i32(TILE)
+                    ) * i32(4)
+                    for t in fx.range_constexpr(gemm.tiles):
+                        m_local = i32(t * TILE) + lane % i32(TILE)
+                        tok = m0 + m_local
+                        live_tok = (
+                            (tok < i32(rows)) & (m_local < i32(m_block))
+                            if (t + 1) * TILE > m_block
+                            else (tok < i32(rows))
+                        )
+                        if live_tok:
+                            bufs.ink_gate.vstore(
+                                (tok * i32(Hq) + g_h) * i32(HEAD_DIM) + local_r,
+                                acc[mt][t],
+                                4,
+                            )
+                group_done_idx = i32(group_done_base) + group
+                if (m_blocks == 1) or (
+                    tiled.arrive(ctx, pages.arg_idx, bufs.ink_gemm_cnt, group_done_idx)
+                    == i32(m_blocks - 1)
+                ):
+                    if (m_blocks > 1) & (ctx.tid == i32(0)):
+                        bufs.ink_gemm_cnt.store(group_done_idx, i32(0))
                     if fx.const_expr(Hq <= 16):
                         iod.signal_iod(
                             rt.sync,
@@ -4566,30 +5065,6 @@ def _run_gate_tiled(
                                 gate_tag,
                                 ctx.tid,
                             )
-            else:
-                if fx.const_expr(Hq <= 16):
-                    iod.signal_iod(
-                        rt.sync,
-                        iod.INK_IOD_HEAD_DONE_BASE,
-                        Hq * 4,
-                        g_h * i32(4),
-                        gate_tag,
-                        ctx.tid,
-                    )
-                else:
-                    if tiled.arrive(
-                        ctx, pages.arg_idx, bufs.ink_gemm_cnt, cnt_all
-                    ) == i32(Hq - 1):
-                        if ctx.tid == i32(0):
-                            bufs.ink_gemm_cnt.store(cnt_all, i32(0))
-                        iod.signal_iod(
-                            rt.sync,
-                            iod.INK_IOD_HEAD_DONE_BASE,
-                            4,
-                            i32(0),
-                            gate_tag,
-                            ctx.tid,
-                        )
 
 
 @flyc.jit
@@ -4608,13 +5083,14 @@ def run_attn_proj_and_attend_tiled(
     kv_splits = rt.ink_attn_kv_splits
     r_groups = -(-(Hq * D_REL) // HEAD_DIM)
     qkvrs_groups = 2 * Hkv + Hq + r_groups
-    qkvrs_units = qkvrs_groups * rt.ink_attn_proj_splits
-    gate_splits = _choose_gate_tiled_splits(Hq, H, rt.ink_attn_proj_splits)
-    gate_units = Hq * gate_splits
+    wide = rows > TILED_RESIDENT_MAX_BATCH
+    m_blocks = -(-rows // proj_m_block(rows, q_width)) if wide else 1
+    qkvrs_units = qkvrs_groups * m_blocks * rt.ink_attn_proj_splits
+    gate_splits = _choose_gate_tiled_splits(Hq, H, rt.ink_attn_proj_splits, rows=rows)
+    gate_units = Hq * m_blocks * gate_splits
 
     max_toks = i32(0)
     total_capped = i32(0)
-    wide = rows > TILED_RESIDENT_MAX_BATCH
     if fx.const_expr(q_width > 1):
         if fx.const_expr(wide):
             for req_i in range(i32(0), i32(requests), i32(1)):
@@ -4725,21 +5201,21 @@ def run_attn_proj_and_attend_tiled(
     fits_stage2 = (attend_ctas + i32(gate_units)) <= ctx.workers
     fits_stage1 = (i32(qkvrs_units + gate_units)) <= ctx.workers
 
-    wid_xcd = _rfl(getattr(ctx, "xcd_worker", ctx.worker))
+    wid_s1 = _rfl(ctx.worker) if wide else _rfl(getattr(ctx, "xcd_worker", ctx.worker))
     kv_tag = iod.iod_step_pos_tag(step, site, sub_id=0)
     gate_tag = iod.iod_step_pos_tag(step, site, sub_id=1)
-    gate_in_stage1 = (~fits_stage2) & fits_stage1
+    gate_in_stage1 = fits_stage1 if wide else ((~fits_stage2) & fits_stage1)
 
-    # Stage 1: Q/K/V/R/sink (+ concurrent gate_attn on idle CUs when Stage 2 needs all 256 CUs).
-    if gate_in_stage1 & (wid_xcd >= i32(qkvrs_units)):
-        if wid_xcd < i32(qkvrs_units + gate_units):
+    # Stage 1: Q/K/V/R/sink (+ concurrent gate_attn on idle CUs).
+    if gate_in_stage1 & (wid_s1 >= i32(qkvrs_units)):
+        if wid_s1 < i32(qkvrs_units + gate_units):
             _run_gate_tiled(
                 ctx,
                 rt,
                 pages,
                 bufs,
                 site=site,
-                gate_wid=wid_xcd - i32(qkvrs_units),
+                gate_wid=wid_s1 - i32(qkvrs_units),
                 gate_workers=i32(gate_units),
                 gate_tag=gate_tag,
                 gate_splits=gate_splits,
@@ -4750,21 +5226,21 @@ def run_attn_proj_and_attend_tiled(
         )
     fx.barrier()
 
-    # Stage 2: disjoint gate_attn (when fits_stage2) + head-parallel / split-KV attend_relbias.
+    # Stage 2: disjoint gate_attn (when not run in Stage 1) + head-parallel / split-KV attend_relbias.
     if ~gate_in_stage1:
         s2_start = fits_stage2.select(attend_ctas, i32(0))
         s2_workers = fits_stage2.select(
             i32(gate_units),
             (ctx.workers < i32(gate_units)).select(ctx.workers, i32(gate_units)),
         )
-        if (wid_xcd >= s2_start) & (wid_xcd < s2_start + s2_workers):
+        if (wid_s1 >= s2_start) & (wid_s1 < s2_start + s2_workers):
             _run_gate_tiled(
                 ctx,
                 rt,
                 pages,
                 bufs,
                 site=site,
-                gate_wid=wid_xcd - s2_start,
+                gate_wid=wid_s1 - s2_start,
                 gate_workers=s2_workers,
                 gate_tag=gate_tag,
                 gate_splits=gate_splits,
@@ -4772,7 +5248,7 @@ def run_attn_proj_and_attend_tiled(
             if ~fits_stage2:
                 fx.barrier()
 
-    wid_att = fits_stage2.select(wid_xcd, _rfl(ctx.worker))
+    wid_att = fits_stage2.select(wid_s1, _rfl(ctx.worker))
     if wid_att < attend_ctas:
         iod.poll_iod_range(
             ctx, rt, pages.control, iod.INK_IOD_KV_READY_BASE, qkvrs_groups, 4, kv_tag

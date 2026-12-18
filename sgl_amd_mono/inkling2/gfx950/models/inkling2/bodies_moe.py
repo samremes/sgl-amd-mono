@@ -2649,6 +2649,74 @@ def _down_item_mx(
 
 
 @flyc.jit
+def _moe_push_line(
+    peer,
+    codec,
+    line,
+    batch: int,
+    lane,
+    values,
+    live,
+    line_live=None,
+    *,
+    two_shot_gpr: int = 0,
+    publish: bool = True,
+    drained: bool = False,
+):
+    if fx.const_expr(two_shot_gpr > 0):
+        exchange.push_line_rs(
+            peer,
+            codec,
+            line,
+            batch,
+            lane,
+            values,
+            live,
+            line_live,
+            groups_per_rank=two_shot_gpr,
+            publish=publish,
+            drained=drained,
+        )
+    else:
+        exchange.push_line(
+            peer,
+            codec,
+            line,
+            lane,
+            values,
+            live,
+            line_live,
+            publish=publish,
+            drained=drained,
+        )
+
+
+@flyc.jit
+def _moe_publish_line(
+    peer,
+    batch: int,
+    line,
+    lane,
+    line_live=None,
+    *,
+    two_shot_gpr: int = 0,
+    drained: bool = False,
+):
+    if fx.const_expr(two_shot_gpr > 0):
+        exchange.publish_line_rs(
+            peer,
+            batch,
+            line,
+            lane,
+            line_live,
+            groups_per_rank=two_shot_gpr,
+            drained=drained,
+        )
+    else:
+        exchange.publish_line(peer, line, lane, line_live, drained=drained)
+
+
+@flyc.jit
 def _push_peer_lines(
     wave,
     lane,
@@ -2658,9 +2726,65 @@ def _push_peer_lines(
     peer,
     codec: exchange.LineCodec,
     cols: int = tiled.ROWS,
+    two_shot_gpr: int = 0,
 ):
     per_group = exchange.exchange_lines_per_group(batch)
     n_sub = cols // tiled.ROWS
+    if fx.const_expr(two_shot_gpr > 0):
+        for base_tb in range(wave, i32(n_sub * per_group), i32(WAVES * 4)):
+            for k in fx.range_constexpr(4):
+                tb = base_tb + i32(k * WAVES)
+                in_range = tb < i32(n_sub * per_group)
+                safe_tb = in_range.select(tb, i32(0))
+                sub = safe_tb // i32(per_group)
+                block = safe_tb % i32(per_group)
+                g64 = group * i32(n_sub) + sub
+                col_off = sub * i32(tiled.ROWS)
+                token = block * i32(exchange.EXCH_TOKENS) + lane // i32(8)
+                in_capture = in_range & (token < i32(batch))
+                safe_tok = in_capture.select(token, i32(0))
+                col8 = (lane % i32(8)) * i32(8)
+                values = [
+                    in_capture.select(
+                        pages.moe_down_acc[
+                            safe_tok * i32(cols) + col_off + col8 + i32(e)
+                        ],
+                        f32(0.0),
+                    )
+                    for e in range(8)
+                ]
+                exchange.push_line_rs(
+                    peer,
+                    codec,
+                    g64 * i32(per_group) + block,
+                    batch,
+                    lane,
+                    values,
+                    in_capture,
+                    line_live=in_range,
+                    groups_per_rank=two_shot_gpr,
+                    publish=False,
+                )
+            rtm.wait_stores()
+            for k in fx.range_constexpr(4):
+                tb = base_tb + i32(k * WAVES)
+                in_range = tb < i32(n_sub * per_group)
+                safe_tb = in_range.select(tb, i32(0))
+                sub = safe_tb // i32(per_group)
+                block = safe_tb % i32(per_group)
+                g64 = group * i32(n_sub) + sub
+                exchange.publish_line_rs(
+                    peer,
+                    batch,
+                    g64 * i32(per_group) + block,
+                    lane,
+                    line_live=in_range,
+                    groups_per_rank=two_shot_gpr,
+                    drained=True,
+                )
+        fx.barrier()
+        return
+
     for tb in range(wave, i32(n_sub * per_group), i32(WAVES)):
         sub = tb // i32(per_group)
         block = tb % i32(per_group)
@@ -2684,13 +2808,30 @@ def _push_peer_lines(
 
 
 @flyc.jit
-def _push_b1_line(lane, pages, peer, codec: exchange.LineCodec, group, per_group: int):
+def _push_b1_line(
+    lane,
+    pages,
+    peer,
+    codec: exchange.LineCodec,
+    group,
+    per_group: int,
+    two_shot_gpr: int = 0,
+):
     in_capture = lane < i32(8)
     col8 = (lane % i32(8)) * i32(8)
     values = [
         in_capture.select(pages.moe_down_acc[col8 + i32(e)], f32(0.0)) for e in range(8)
     ]
-    exchange.push_line(peer, codec, group * i32(per_group), lane, values, in_capture)
+    _moe_push_line(
+        peer,
+        codec,
+        group * i32(per_group),
+        1,
+        lane,
+        values,
+        in_capture,
+        two_shot_gpr=two_shot_gpr,
+    )
 
 
 @flyc.jit
@@ -2704,6 +2845,7 @@ def _run_moe_down_gemv(
     use_mxfp8: bool,
     peer=None,
     codec: exchange.LineCodec = exchange.LineCodec.BF16,
+    two_shot_gpr: int = 0,
 ):
     """Wave-owned 128B-coalesced GEMV ``moe_down`` for ``B == 1``.
 
@@ -2916,13 +3058,29 @@ def _run_moe_down_gemv(
                         syncscope=fx.rocdl.SyncScope.Wavefront,
                         ordering=fx.AtomicOrdering.AcqRel,
                     )
-                    _push_b1_line(lane, pages, peer, codec, group, per_group)
+                    _push_b1_line(
+                        lane,
+                        pages,
+                        peer,
+                        codec,
+                        group,
+                        per_group,
+                        two_shot_gpr=two_shot_gpr,
+                    )
         else:
             if lane < i32(per_unit):
                 pages.moe_down_acc[wave * i32(per_unit) + lane] = o0
             fx.barrier()
             if wave == i32(0):
-                _push_b1_line(lane, pages, peer, codec, group, per_group)
+                _push_b1_line(
+                    lane,
+                    pages,
+                    peer,
+                    codec,
+                    group,
+                    per_group,
+                    two_shot_gpr=two_shot_gpr,
+                )
         if unit + ctx.workers < i32(total_units):
             fx.barrier()
 
@@ -3073,6 +3231,7 @@ def _down_store_and_fold(
     peer,
     codec: exchange.LineCodec,
     cols: int = tiled.ROWS,
+    two_shot_gpr: int = 0,
 ):
     """Store ``cols``-wide ``pages.moe_down_acc`` to ``bufs.moe_down_part``, arrive on ``moe_down_cnt``,
     and have the last arriver fold ``0..count-1`` into ``peer`` or ``bufs.moe_out`` (direct when ``count == 1``)."""
@@ -3083,7 +3242,17 @@ def _down_store_and_fold(
 
     if fx.const_expr(count == 1):
         if fx.const_expr(peer is not None):
-            _push_peer_lines(wave, lane, pages, group, batch, peer, codec, cols)
+            _push_peer_lines(
+                wave,
+                lane,
+                pages,
+                group,
+                batch,
+                peer,
+                codec,
+                cols,
+                two_shot_gpr=two_shot_gpr,
+            )
         else:
             for v in range(tid, i32(total_vecs), i32(THREADS)):
                 tok = v // i32(vecs_per_row)
@@ -3126,7 +3295,17 @@ def _down_store_and_fold(
                 for e in fx.range_constexpr(4):
                     pages.moe_down_acc[tok * i32(cols) + col + i32(e)] = total[e]
             fx.barrier()
-            _push_peer_lines(wave, lane, pages, group, batch, peer, codec, cols)
+            _push_peer_lines(
+                wave,
+                lane,
+                pages,
+                group,
+                batch,
+                peer,
+                codec,
+                cols,
+                two_shot_gpr=two_shot_gpr,
+            )
         else:
             for v in range(tid, i32(total_vecs), i32(THREADS)):
                 tok = v // i32(vecs_per_row)
@@ -3162,6 +3341,7 @@ def _down_run_splitk(
     use_mxfp8: bool,
     peer,
     codec: exchange.LineCodec,
+    two_shot_gpr: int = 0,
 ):
     chunks_i = -(-inter // tiled.CHUNK)
     per = chunks_i // down_splits
@@ -3203,6 +3383,7 @@ def _down_run_splitk(
             hidden,
             peer,
             codec,
+            two_shot_gpr=two_shot_gpr,
         )
 
 
@@ -3250,6 +3431,7 @@ def _push_peer_lines_chunk(
     peer,
     codec: exchange.LineCodec,
     cols: int,
+    two_shot_gpr: int = 0,
 ):
     per_group = exchange.exchange_lines_per_group(batch)
     chunk_lines = WIDE_BATCH_TILE // exchange.EXCH_TOKENS
@@ -3274,14 +3456,16 @@ def _push_peer_lines_chunk(
             )
             for e in range(8)
         ]
-        exchange.push_line(
+        _moe_push_line(
             peer,
             codec,
             g64 * i32(per_group) + safe_line,
+            batch,
             lane,
             values,
             in_capture,
             line_live,
+            two_shot_gpr=two_shot_gpr,
         )
     fx.barrier()
 
@@ -3300,6 +3484,7 @@ def _down_store_single_wide(
     codec: exchange.LineCodec,
     had_item,
     cols: int = tiled.ROWS,
+    two_shot_gpr: int = 0,
 ):
     """Single-split (``count == 1``) direct store/push for ``not has_down_part`` tiny-shape fallback."""
     tid = ctx.tid
@@ -3310,7 +3495,17 @@ def _down_store_single_wide(
         fx.barrier()
     if fx.const_expr(peer is not None):
         _push_peer_lines_chunk(
-            wave, lane, pages, group, m_chunk, m0, batch, peer, codec, cols
+            wave,
+            lane,
+            pages,
+            group,
+            m_chunk,
+            m0,
+            batch,
+            peer,
+            codec,
+            cols,
+            two_shot_gpr=two_shot_gpr,
         )
     else:
         vecs_per_row = cols // 4
@@ -3343,6 +3538,7 @@ def _finalize_down_group(
     peer,
     codec: exchange.LineCodec,
     cols: int,
+    two_shot_gpr: int = 0,
 ):
     """Read ``[batch, cols]`` FP32 from ``bufs.moe_down_part``, zero ``moe_down_part`` in-place,
     and write ``bufs.moe_out`` or push ``PeerLines`` ``peer``."""
@@ -3366,6 +3562,103 @@ def _finalize_down_group(
     n_sub = cols // tiled.ROWS
     part_base = bufs.moe_down_part.address(i32(0))
     bufs.moe_down_part._check_writable()
+    if fx.const_expr(two_shot_gpr > 0):
+        for base_tb in range(wave, i32(n_sub * lpg), i32(WAVES * 4)):
+            for k in fx.range_constexpr(4):
+                tb = base_tb + i32(k * WAVES)
+                in_range = tb < i32(n_sub * lpg)
+                safe_tb = in_range.select(tb, i32(0))
+                sub = safe_tb // i32(lpg)
+                block = safe_tb % i32(lpg)
+                g64 = group * i32(n_sub) + sub
+                token = block * i32(exchange.EXCH_TOKENS) + lane // i32(8)
+                in_capture = in_range & (token < i32(batch))
+                col_off = (
+                    group * i32(cols) + sub * i32(tiled.ROWS) + (lane % i32(8)) * i32(8)
+                )
+                if fx.const_expr(batch % exchange.EXCH_TOKENS == 0):
+                    safe_tok = in_range.select(token, i32(0))
+                    part_off = safe_tok * i32(hidden) + col_off
+                    v_lo = bufs.moe_down_part.vload(part_off, 4)
+                    v_hi = bufs.moe_down_part.vload(part_off + i32(4), 4)
+                    if in_range:
+                        bufs.moe_down_part.vstore(part_off, zero4, 4)
+                        bufs.moe_down_part.vstore(part_off + i32(4), zero4, 4)
+                else:
+                    part_off = in_capture.select(
+                        token * i32(hidden) + col_off, i32(batch * hidden)
+                    )
+                    v_lo = fx.Vector(
+                        mem.load(
+                            part_base,
+                            part_off,
+                            fx.Float32,
+                            4,
+                            mem.CachePolicy.AGENT,
+                            extent=batch * hidden,
+                        )
+                    )
+                    v_hi = fx.Vector(
+                        mem.load(
+                            part_base,
+                            part_off + i32(4),
+                            fx.Float32,
+                            4,
+                            mem.CachePolicy.AGENT,
+                            extent=batch * hidden,
+                        )
+                    )
+                    mem.store(
+                        part_base,
+                        part_off,
+                        zero4,
+                        fx.Float32,
+                        4,
+                        mem.CachePolicy.AGENT,
+                        extent=batch * hidden,
+                    )
+                    mem.store(
+                        part_base,
+                        part_off + i32(4),
+                        zero4,
+                        fx.Float32,
+                        4,
+                        mem.CachePolicy.AGENT,
+                        extent=batch * hidden,
+                    )
+                values = [v_lo[e] for e in range(4)] + [v_hi[e] for e in range(4)]
+                exchange.push_line_rs(
+                    peer,
+                    codec,
+                    g64 * i32(lpg) + block,
+                    batch,
+                    lane,
+                    values,
+                    in_capture,
+                    line_live=in_range,
+                    groups_per_rank=two_shot_gpr,
+                    publish=False,
+                )
+            rtm.wait_stores()
+            for k in fx.range_constexpr(4):
+                tb = base_tb + i32(k * WAVES)
+                in_range = tb < i32(n_sub * lpg)
+                safe_tb = in_range.select(tb, i32(0))
+                sub = safe_tb // i32(lpg)
+                block = safe_tb % i32(lpg)
+                g64 = group * i32(n_sub) + sub
+                exchange.publish_line_rs(
+                    peer,
+                    batch,
+                    g64 * i32(lpg) + block,
+                    lane,
+                    line_live=in_range,
+                    groups_per_rank=two_shot_gpr,
+                    drained=True,
+                )
+        fx.barrier()
+        return
+
     for tb in range(wave, i32(n_sub * lpg), i32(WAVES)):
         sub = tb // i32(lpg)
         block = tb % i32(lpg)
@@ -3430,7 +3723,14 @@ def _finalize_down_group(
 
 @flyc.jit
 def _zero_down_output(
-    ctx, bufs, wid, batch: int, hidden: int, peer, codec: exchange.LineCodec
+    ctx,
+    bufs,
+    wid,
+    batch: int,
+    hidden: int,
+    peer,
+    codec: exchange.LineCodec,
+    two_shot_gpr: int = 0,
 ):
     """Cooperatively zero ``bufs.moe_out`` or push all-zero ``PeerLines`` when ``num_items == 0``."""
     tid = ctx.tid
@@ -3447,6 +3747,40 @@ def _zero_down_output(
     wave_id = wave * ctx.workers + wid
     stride_waves = ctx.workers * i32(WAVES)
     zeros8 = [f32(0.0)] * 8
+    if fx.const_expr(two_shot_gpr > 0):
+        for base_line in range(wave_id, i32(total_lines), stride_waves * i32(4)):
+            for k in fx.range_constexpr(4):
+                line = base_line + i32(k) * stride_waves
+                in_range = line < i32(total_lines)
+                safe_line = in_range.select(line, i32(0))
+                block = safe_line % i32(lpg)
+                token = block * i32(exchange.EXCH_TOKENS) + lane // i32(8)
+                in_capture = in_range & (token < i32(batch))
+                exchange.push_line_rs(
+                    peer,
+                    codec,
+                    line,
+                    batch,
+                    lane,
+                    zeros8,
+                    in_capture,
+                    line_live=in_range,
+                    groups_per_rank=two_shot_gpr,
+                    publish=False,
+                )
+            rtm.wait_stores()
+            for k in fx.range_constexpr(4):
+                line = base_line + i32(k) * stride_waves
+                exchange.publish_line_rs(
+                    peer,
+                    batch,
+                    line,
+                    lane,
+                    line_live=(line < i32(total_lines)),
+                    groups_per_rank=two_shot_gpr,
+                    drained=True,
+                )
+        return
     for line in range(wave_id, i32(total_lines), stride_waves):
         block = line % i32(lpg)
         token = block * i32(exchange.EXCH_TOKENS) + lane // i32(8)
@@ -3467,6 +3801,7 @@ def _arrive_and_finalize_down_group(
     peer,
     codec: exchange.LineCodec,
     cols: int,
+    two_shot_gpr: int = 0,
 ):
     """Drain ``moe_down_part`` atomics, add ``local_cnt`` to ``moe_down_cnt[group]``, and finalize on last arrival."""
     rtm.wait_stores()
@@ -3480,7 +3815,17 @@ def _arrive_and_finalize_down_group(
     if seen + local_cnt == expected_arrivals:
         if ctx.tid == i32(0):
             bufs.moe_down_cnt.store(cnt_idx, i32(0))
-        _finalize_down_group(ctx, bufs, group, batch, hidden, peer, codec, cols)
+        _finalize_down_group(
+            ctx,
+            bufs,
+            group,
+            batch,
+            hidden,
+            peer,
+            codec,
+            cols,
+            two_shot_gpr=two_shot_gpr,
+        )
 
 
 @flyc.jit
@@ -3599,6 +3944,7 @@ def _run_moe_down_wide(
     use_mxfp8: bool,
     peer,
     codec: exchange.LineCodec,
+    two_shot_gpr: int = 0,
 ):
     """Expert-major ``moe_down`` for ``rows > 32`` with MALL-resident ``[B, H]`` FP32 scatter-accumulate."""
     work_base, items_base, tok_base, wt_base = _route_offsets(B, K, E_loc)
@@ -3609,7 +3955,7 @@ def _run_moe_down_wide(
     chunks_i = -(-I // tiled.CHUNK)
 
     if num_items == i32(0):
-        _zero_down_output(ctx, bufs, wid, B, H, peer, codec)
+        _zero_down_output(ctx, bufs, wid, B, H, peer, codec, two_shot_gpr=two_shot_gpr)
     elif fx.const_expr(has_down_part):
         use_split_k = down_splits > 1 and (I % (down_splits * 256) == 0)
         if use_split_k & (num_items * i32(groups_h) < i32(180)):
@@ -3674,6 +4020,7 @@ def _run_moe_down_wide(
                         peer,
                         codec,
                         tiled.ROWS,
+                        two_shot_gpr=two_shot_gpr,
                     )
                     local_cnt = i32(0)
                 else:
@@ -3733,6 +4080,7 @@ def _run_moe_down_wide(
                         peer,
                         codec,
                         tiled.ROWS,
+                        two_shot_gpr=two_shot_gpr,
                     )
                     local_cnt = i32(0)
                 else:
@@ -3783,7 +4131,18 @@ def _run_moe_down_wide(
                         m0=m0,
                     )
             _down_store_single_wide(
-                ctx, pages, bufs, m_chunk, m0, group, B, H, peer, codec, had_item
+                ctx,
+                pages,
+                bufs,
+                m_chunk,
+                m0,
+                group,
+                B,
+                H,
+                peer,
+                codec,
+                had_item,
+                two_shot_gpr=two_shot_gpr,
             )
 
 
@@ -3799,13 +4158,22 @@ def run_moe_down(
     use_mxfp8: bool,
     peer=None,
     codec: exchange.LineCodec = exchange.LineCodec.BF16,
+    two_shot_gpr: int = 0,
 ):
     """Output-group-owned down projection with deterministic FP32 weighted accumulation
     across all local active experts into ``bufs.moe_out [B, H]`` or ``PeerLines`` ``peer``."""
     B = rt.ink_rows
     if fx.const_expr(use_gemv(B)):
         _run_moe_down_gemv(
-            ctx, rt, pages, bufs, site=site, use_mxfp8=use_mxfp8, peer=peer, codec=codec
+            ctx,
+            rt,
+            pages,
+            bufs,
+            site=site,
+            use_mxfp8=use_mxfp8,
+            peer=peer,
+            codec=codec,
+            two_shot_gpr=two_shot_gpr,
         )
         return
     H = rt.ink_hidden
@@ -3837,6 +4205,7 @@ def run_moe_down(
             use_mxfp8,
             peer,
             codec,
+            two_shot_gpr=two_shot_gpr,
         )
         return
     weights = _make_down_weights(rt, site, use_mxfp8)
@@ -3898,6 +4267,7 @@ def run_moe_down(
                     H,
                     peer,
                     codec,
+                    two_shot_gpr=two_shot_gpr,
                 )
         else:
             _down_run_splitk(
@@ -3921,6 +4291,7 @@ def run_moe_down(
                 use_mxfp8,
                 peer,
                 codec,
+                two_shot_gpr=two_shot_gpr,
             )
     elif fx.const_expr(use_split_k):
         _down_run_splitk(
@@ -3944,6 +4315,7 @@ def run_moe_down(
             use_mxfp8,
             peer,
             codec,
+            two_shot_gpr=two_shot_gpr,
         )
     else:
         for group in range(wid, i32(groups_h), ctx.workers):
@@ -3967,7 +4339,18 @@ def run_moe_down(
                     K,
                 )
             _down_store_and_fold(
-                ctx, pages, bufs, group, i32(0), 1, 1, B, H, peer, codec
+                ctx,
+                pages,
+                bufs,
+                group,
+                i32(0),
+                1,
+                1,
+                B,
+                H,
+                peer,
+                codec,
+                two_shot_gpr=two_shot_gpr,
             )
 
 
@@ -5479,13 +5862,16 @@ def _run_fused_fp4_wide(
     prefetch_w2: bool,
     peer,
     codec: exchange.LineCodec,
+    two_shot_gpr: int = 0,
 ):
     """Fused ``mt2_up -> mt2_down`` for ``rows > 32``: 32-token items, XCD-contiguous run placement
     with ``CachePolicy.CACHED``, per-item handover, and expert-major FP32 scatter-accumulate."""
     work_base, items_base, tok_base, wt_base = _route_offsets(B, K, E_loc)
     num_items = _rfl_i32(bufs.moe_route.load(i32(work_base)))
     if num_items == i32(0):
-        _zero_down_output(ctx, bufs, dn_wid, B, H, peer, codec)
+        _zero_down_output(
+            ctx, bufs, dn_wid, B, H, peer, codec, two_shot_gpr=two_shot_gpr
+        )
     else:
         row_groups64 = I // tiled.ROWS
         total_up_units = num_items * i32(row_groups64)
@@ -5588,6 +5974,7 @@ def _run_fused_fp4_wide(
                             peer,
                             codec,
                             tiled.ROWS,
+                            two_shot_gpr=two_shot_gpr,
                         )
                         local_cnt = i32(0)
                     else:
@@ -5657,6 +6044,7 @@ def _run_fused_fp4_wide(
                             peer,
                             codec,
                             DOWN_ROWS_128,
+                            two_shot_gpr=two_shot_gpr,
                         )
                         local_cnt = i32(0)
                     else:
@@ -5727,6 +6115,7 @@ def _run_fused_fp4_wide(
                     codec,
                     had_item,
                     cols=DOWN_ROWS_128,
+                    two_shot_gpr=two_shot_gpr,
                 )
 
 
@@ -5746,6 +6135,7 @@ def run_moe_up_down_fused_fp4(
     down_depth: int = MT2_DOWN_DEPTH,
     prefetch_w2: bool = True,
     balance_cta: bool = True,
+    two_shot_gpr: int = 0,
 ):
     """Single-phase fused ``mt2_up -> mt2_down`` for MXFP4 (``B > GEMV_MAX_BATCH``,
     ``H % 128 == 0``, ``I % 64 == 0``): 0 ``Sync.GRID``, 1 ``_build_local_lists``,
@@ -5820,6 +6210,7 @@ def run_moe_up_down_fused_fp4(
             prefetch_w2,
             peer,
             codec,
+            two_shot_gpr=two_shot_gpr,
         )
         return
 
@@ -5905,6 +6296,7 @@ def run_moe_up_down_fused_fp4(
                 peer,
                 codec,
                 cols=DOWN_ROWS_128,
+                two_shot_gpr=two_shot_gpr,
             )
     else:
         per = chunks_i // down_splits
@@ -5951,6 +6343,7 @@ def run_moe_up_down_fused_fp4(
                 H,
                 peer,
                 codec,
+                two_shot_gpr=two_shot_gpr,
             )
 
 

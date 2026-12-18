@@ -7,6 +7,7 @@ import flydsl.compiler as flyc
 import flydsl.expr as fx
 
 from ... import formats
+from ... import runtime_core as rtm
 from ...blocks import exchange, gemv, mem, tiled
 from ...blocks.primitives import LANES, WAVES, f32, i32
 from ...blocks.tiled import ROWS, TILE
@@ -16,7 +17,6 @@ from .attn_common import (
     GEMV_MAX_BATCH,
     HEAD_DIM,
     RESIDENT_MAX_CHUNKS,
-    TILED_M_BLOCK,
     TILED_RESIDENT_MAX_BATCH,
     WO_GEMV_CTAS_PER_64,
     WO_GEMV_USE_NT,
@@ -25,6 +25,7 @@ from .attn_common import (
     _NTBF16Stack,
     _rfl,
     _u64,
+    wo_m_block,
 )
 from .engine import WeightKind
 
@@ -583,12 +584,35 @@ def preload_attn_wo_first_row(ctx, rt, *, site, step):
     if rows > GEMV_MAX_BATCH:
         wo_splits = rt.ink_attn_wo_splits
         plan = tiled.SplitK(H, Dq, wo_splits, mtiles=1)
-        resident = (rows <= TILED_RESIDENT_MAX_BATCH) and (
-            plan.per <= RESIDENT_MAX_CHUNKS
-        )
+        wide = rows > TILED_RESIDENT_MAX_BATCH
+        resident = (not wide) and (plan.per <= RESIDENT_MAX_CHUNKS)
         wo_base = _u64(eng.weight(rt, WeightKind.ATTN_O, site.position))
         weights = tiled.Weights(wo_base, H, Dq)
-        wid_wo = _rfl(getattr(ctx, "xcd_worker", ctx.worker))
+        if wide and wo_splits == 1:
+            wid_wo = _rfl(ctx.worker)
+            m_block = wo_m_block(rows)
+            wo_m_blocks = -(-rows // m_block)
+            total_units = plan.groups * wo_m_blocks
+            live = wid_wo < i32(total_units)
+            group0 = live.select(wid_wo, i32(0)) // i32(wo_m_blocks)
+            wave, lane = ctx.tid // i32(LANES), ctx.tid % i32(LANES)
+            row = group0 * i32(ROWS) + wave * i32(TILE) + lane % i32(TILE)
+            return (
+                "tiled",
+                tiled.preload(
+                    weights,
+                    wo_base,
+                    [row],
+                    i32(0),
+                    plan.per,
+                    lane // i32(TILE),
+                    resident=False,
+                    mask=live,
+                ),
+            )
+        wid_wo = (
+            _rfl(ctx.worker) if wide else _rfl(getattr(ctx, "xcd_worker", ctx.worker))
+        )
         return (
             "tiled",
             tiled.unit_preload(
@@ -706,6 +730,34 @@ def _run_attn_wo_gemv(
 
 
 @flyc.jit
+def _wo_push_line(
+    peer,
+    codec,
+    line,
+    rows: int,
+    lane,
+    values,
+    in_capture,
+    line_live=None,
+    two_shot_gpr: int = 0,
+):
+    if fx.const_expr(two_shot_gpr > 0):
+        exchange.push_line_rs(
+            peer,
+            codec,
+            line,
+            rows,
+            lane,
+            values,
+            in_capture,
+            line_live,
+            groups_per_rank=two_shot_gpr,
+        )
+    else:
+        exchange.push_line(peer, codec, line, lane, values, in_capture, line_live)
+
+
+@flyc.jit
 def _wo_tiled_finish_unit(
     ctx,
     gemm,
@@ -727,6 +779,7 @@ def _wo_tiled_finish_unit(
     epilogue,
     unit,
     p_in,
+    two_shot_gpr: int = 0,
 ):
     group = _rfl(unit % i32(plan.groups))
     split = _rfl(unit // i32(plan.groups))
@@ -779,8 +832,16 @@ def _wo_tiled_finish_unit(
             col = group * i32(exchange.EXCH_COLS) + (lane % i32(8)) * i32(8)
             sums = tiled.sum_partials_wide(gemm_part, plan, rows, safe_tok, col, 8)
             values = [in_capture.select(sums[e], f32(0.0)) for e in range(8)]
-            exchange.push_line(
-                peer, codec, group * i32(per_group) + block, lane, values, in_capture
+            _wo_push_line(
+                peer,
+                codec,
+                group * i32(per_group) + block,
+                rows,
+                lane,
+                values,
+                in_capture,
+                None,
+                two_shot_gpr,
             )
 
 
@@ -800,11 +861,15 @@ def _wo_tiled_peer_splitk(
     per_group: int,
     wo_splits: int,
     pending=None,
+    two_shot_gpr: int = 0,
+    slot=None,
 ):
     gemm_part = bufs.ink_gemm_part
     gemm_cnt = bufs.ink_gemm_cnt
     arg_idx = pages.arg_idx
-    wid_wo = _rfl(getattr(ctx, "xcd_worker", ctx.worker))
+    wid_wo = (
+        _rfl(getattr(ctx, "xcd_worker", ctx.worker)) if slot is None else _rfl(slot)
+    )
     wave, lane = ctx.tid // i32(LANES), ctx.tid % i32(LANES)
     j = lane % i32(TILE)
     epilogue = tiled.partial_epilogue(gemm, plan, gemm_part)
@@ -834,6 +899,7 @@ def _wo_tiled_peer_splitk(
                 epilogue,
                 wid_wo,
                 pending,
+                two_shot_gpr,
             )
         for unit in range(start, i32(plan.units), ctx.workers):
             _wo_tiled_finish_unit(
@@ -857,6 +923,7 @@ def _wo_tiled_peer_splitk(
                 epilogue,
                 unit,
                 None,
+                two_shot_gpr,
             )
     else:
         for unit in range(wid_wo, i32(plan.units), ctx.workers):
@@ -881,7 +948,23 @@ def _wo_tiled_peer_splitk(
                 epilogue,
                 unit,
                 None,
+                two_shot_gpr,
             )
+
+
+@flyc.jit
+def _run_wide_wo_units(ctx, wid_wo, total_units: int, pending, run_fn):
+    if fx.const_expr(pending is not None):
+        start = (
+            wid_wo + ctx.workers
+        )  # ahead of first unit: avoids MLIR irreducible-loop merging
+        if wid_wo < i32(total_units):
+            run_fn(wid_wo, pending)
+        for unit in range(start, i32(total_units), ctx.workers):
+            run_fn(unit, None)
+    else:
+        for unit in range(wid_wo, i32(total_units), ctx.workers):
+            run_fn(unit, None)
 
 
 def run_attn_wo(
@@ -896,10 +979,11 @@ def run_attn_wo(
     codec: exchange.LineCodec = exchange.LineCodec.BF16,
     signal_iod: bool = False,
     prefetched=None,
+    two_shot_gpr: int = 0,
 ):
     """BF16 output projection ``wo [H, local_q_heads * head_dim]`` (wave-owned GEMV for ``rows <= 4``,
-    tiled Split-K above), with optional ``PeerLines`` push (TP>1), IOD completion signal (TP1),
-    or pre-``Sync.GRID #1`` seam prefetch (``preload_attn_wo_first_row``)."""
+    tiled Split-K / spatial ``(group, m_blk)`` above), with optional ``PeerLines`` push (TP>1),
+    IOD completion signal (TP1), or pre-``Sync.GRID #1`` seam prefetch (``preload_attn_wo_first_row``)."""
     rows = rt.ink_attn_rows
     if fx.const_expr(rows <= GEMV_MAX_BATCH):
         _run_attn_wo_gemv(
@@ -923,7 +1007,7 @@ def run_attn_wo(
     plan = tiled.SplitK(H, Dq, wo_splits, mtiles=1)
     wide = rows > TILED_RESIDENT_MAX_BATCH
     resident = (not wide) and (plan.per <= RESIDENT_MAX_CHUNKS)
-    m_block = TILED_M_BLOCK if wide else None
+    m_block = wo_m_block(rows) if wide else None
     gemm = tiled.Gemm(
         pages.ink_wo_stage, rows, ctx.tid, mtiles=1, resident=resident, m_block=m_block
     )
@@ -932,7 +1016,8 @@ def run_attn_wo(
     tiled_pending = (
         prefetched[1] if (prefetched is not None and prefetched[0] == "tiled") else None
     )
-    wid_wo = _rfl(getattr(ctx, "xcd_worker", ctx.worker))
+    wid_wo = _rfl(ctx.worker) if wide else _rfl(getattr(ctx, "xcd_worker", ctx.worker))
+    wave, lane = ctx.tid // i32(LANES), ctx.tid % i32(LANES)
 
     def source(row, k):
         return bufs.ink_attn_o.vload(row * i32(Dq) + k, 8, widen=False)
@@ -940,7 +1025,7 @@ def run_attn_wo(
     if peer is not None:
         per_group = exchange.exchange_lines_per_group(rows)
         if wo_splits == 1:
-            stage_rows = min(rows, TILED_M_BLOCK) if wide else rows
+            stage_rows = min(rows, m_block) if wide else rows
             stage_f32_ptr = fx.recast_iter(
                 fx.PointerType.get(fx.Float32.ir_type, fx.AddressSpace.Shared, 16),
                 pages.ink_wo_stage.view.ptr,
@@ -951,57 +1036,126 @@ def run_attn_wo(
 
             @flyc.jit
             def _push_stage_block(
-                unit, lane, acc, row0, m_block_lines: int, *, check_line_live: bool
+                group, lane_in, acc, row0, m_block_lines: int, *, check_line_live: bool
             ):
                 fx.barrier()
-                wave = ctx.tid // i32(LANES)
-                quad = lane // i32(TILE)
-                col_in_grp = wave * i32(TILE) + quad * i32(4)
+                wave_in = ctx.tid // i32(LANES)
+                quad = lane_in // i32(TILE)
+                col_in_grp = wave_in * i32(TILE) + quad * i32(4)
                 for t in fx.range_constexpr(gemm.tiles):
-                    local_tok = i32(t * TILE) + lane % i32(TILE)
+                    local_tok = i32(t * TILE) + lane_in % i32(TILE)
                     if row0 + local_tok < i32(rows):
                         for e in fx.range_constexpr(4):
                             stage_2d[local_tok, col_in_grp + i32(e)] = acc[t][e]
                 fx.barrier()
                 block0 = row0 // i32(exchange.EXCH_TOKENS)
-                for b_local in range(wave, i32(m_block_lines), i32(WAVES)):
-                    line_block = block0 + b_local
-                    line_live = (
-                        (line_block < i32(per_group))
-                        if fx.const_expr(check_line_live)
-                        else None
-                    )
-                    safe_line = (
-                        line_live.select(line_block, i32(0))
-                        if fx.const_expr(check_line_live)
-                        else line_block
-                    )
-                    local_tok = b_local * i32(exchange.EXCH_TOKENS) + lane // i32(8)
-                    token = row0 + local_tok
-                    in_capture = token < i32(rows)
-                    safe_local = in_capture.select(local_tok, i32(0))
-                    col8 = (lane % i32(8)) * i32(8)
-                    values = [
-                        in_capture.select(stage_2d[safe_local, col8 + i32(e)], f32(0.0))
-                        for e in range(8)
-                    ]
-                    exchange.push_line(
-                        peer,
-                        codec,
-                        unit * i32(per_group) + safe_line,
-                        lane,
-                        values,
-                        in_capture,
-                        line_live,
-                    )
+                if fx.const_expr(two_shot_gpr > 0):
+                    for b_it in fx.range_constexpr(-(-m_block_lines // WAVES)):
+                        b_local = i32(b_it * WAVES) + wave_in
+                        if b_local < i32(m_block_lines):
+                            line_block = block0 + b_local
+                            line_live = (
+                                (line_block < i32(per_group))
+                                if fx.const_expr(check_line_live)
+                                else None
+                            )
+                            safe_line = (
+                                line_live.select(line_block, i32(0))
+                                if fx.const_expr(check_line_live)
+                                else line_block
+                            )
+                            local_tok = b_local * i32(
+                                exchange.EXCH_TOKENS
+                            ) + lane_in // i32(8)
+                            token = row0 + local_tok
+                            in_capture = token < i32(rows)
+                            safe_local = in_capture.select(local_tok, i32(0))
+                            col8 = (lane_in % i32(8)) * i32(8)
+                            values = [
+                                in_capture.select(
+                                    stage_2d[safe_local, col8 + i32(e)], f32(0.0)
+                                )
+                                for e in range(8)
+                            ]
+                            exchange.push_line_rs(
+                                peer,
+                                codec,
+                                group * i32(per_group) + safe_line,
+                                rows,
+                                lane_in,
+                                values,
+                                in_capture,
+                                line_live,
+                                groups_per_rank=two_shot_gpr,
+                                publish=False,
+                            )
+                    rtm.wait_stores()
+                    for b_it in fx.range_constexpr(-(-m_block_lines // WAVES)):
+                        b_local = i32(b_it * WAVES) + wave_in
+                        if b_local < i32(m_block_lines):
+                            line_block = block0 + b_local
+                            line_live = (
+                                (line_block < i32(per_group))
+                                if fx.const_expr(check_line_live)
+                                else None
+                            )
+                            safe_line = (
+                                line_live.select(line_block, i32(0))
+                                if fx.const_expr(check_line_live)
+                                else line_block
+                            )
+                            exchange.publish_line_rs(
+                                peer,
+                                rows,
+                                group * i32(per_group) + safe_line,
+                                lane_in,
+                                line_live,
+                                groups_per_rank=two_shot_gpr,
+                                drained=True,
+                            )
+                else:
+                    for b_local in range(wave_in, i32(m_block_lines), i32(WAVES)):
+                        line_block = block0 + b_local
+                        line_live = (
+                            (line_block < i32(per_group))
+                            if fx.const_expr(check_line_live)
+                            else None
+                        )
+                        safe_line = (
+                            line_live.select(line_block, i32(0))
+                            if fx.const_expr(check_line_live)
+                            else line_block
+                        )
+                        local_tok = b_local * i32(
+                            exchange.EXCH_TOKENS
+                        ) + lane_in // i32(8)
+                        token = row0 + local_tok
+                        in_capture = token < i32(rows)
+                        safe_local = in_capture.select(local_tok, i32(0))
+                        col8 = (lane_in % i32(8)) * i32(8)
+                        values = [
+                            in_capture.select(
+                                stage_2d[safe_local, col8 + i32(e)], f32(0.0)
+                            )
+                            for e in range(8)
+                        ]
+                        exchange.push_line(
+                            peer,
+                            codec,
+                            group * i32(per_group) + safe_line,
+                            lane_in,
+                            values,
+                            in_capture,
+                            line_live,
+                        )
                 fx.barrier()
 
             if not wide:
 
                 @flyc.jit
-                def push_epilogue(unit, split, first_row, lane, acc):
+                def push_epilogue(unit, split, first_row, lane_in, acc):
                     _push_stage_block(
-                        unit, lane, acc, i32(0), per_group, check_line_live=False
+                        unit, lane_in, acc, i32(0), per_group, check_line_live=False
                     )
 
                 tiled.gemm_units(
@@ -1016,24 +1170,25 @@ def run_attn_wo(
                     slot=wid_wo,
                 )
             else:
-                m_block_lines = TILED_M_BLOCK // exchange.EXCH_TOKENS
+                wo_m_blocks = -(-rows // m_block)
+                total_units = plan.groups * wo_m_blocks
+                m_block_lines = m_block // exchange.EXCH_TOKENS
 
                 @flyc.jit
-                def push_epilogue_wide(unit, split, first_row, lane, acc, row0=0):
+                def _run_wide_peer_unit(unit, p_in):
+                    group = _rfl(unit // i32(wo_m_blocks))
+                    m_blk = _rfl(unit % i32(wo_m_blocks))
+                    m0 = m_blk * i32(m_block)
+                    row = group * i32(ROWS) + wave * i32(TILE) + lane % i32(TILE)
+                    acc = gemm.run(
+                        source, weights, wo_base, [row], i32(0), plan.per, p_in, row0=m0
+                    )
                     _push_stage_block(
-                        unit, lane, acc, i32(row0), m_block_lines, check_line_live=True
+                        group, lane, acc[0], m0, m_block_lines, check_line_live=True
                     )
 
-                tiled.gemm_units(
-                    ctx,
-                    gemm,
-                    source,
-                    weights,
-                    wo_base,
-                    plan,
-                    push_epilogue_wide,
-                    pending=tiled_pending,
-                    slot=wid_wo,
+                _run_wide_wo_units(
+                    ctx, wid_wo, total_units, tiled_pending, _run_wide_peer_unit
                 )
         else:
             _wo_tiled_peer_splitk(
@@ -1051,10 +1206,58 @@ def run_attn_wo(
                 per_group,
                 wo_splits,
                 pending=tiled_pending,
+                two_shot_gpr=two_shot_gpr,
+                slot=wid_wo,
             )
         return
 
     finish = tiled.store_epilogue(gemm, H, bufs.ink_wo_out)
+    if wide and wo_splits == 1:
+        wo_groups = H // ROWS
+        wo_m_blocks = -(-rows // m_block)
+        total_units = wo_groups * wo_m_blocks
+        wo_tag = iod.iod_step_pos_tag(step, site, sub_id=3) if signal_iod else None
+
+        @flyc.jit
+        def _run_wide_direct_unit(unit, p_in):
+            group = _rfl(unit // i32(wo_m_blocks))
+            m_blk = _rfl(unit % i32(wo_m_blocks))
+            m0 = m_blk * i32(m_block)
+            first_row = group * i32(ROWS) + wave * i32(TILE)
+            row = first_row + lane % i32(TILE)
+            acc = gemm.run(
+                source, weights, wo_base, [row], i32(0), plan.per, p_in, row0=m0
+            )
+            finish(group, i32(0), first_row, lane, acc[0], row0=m0)
+            if fx.const_expr(signal_iod):
+                if wo_m_blocks == 1:
+                    iod.signal_iod(
+                        rt.sync,
+                        iod.INK_IOD_EXP_DONE_BASE,
+                        wo_groups,
+                        group,
+                        wo_tag,
+                        ctx.tid,
+                    )
+                elif tiled.arrive(ctx, pages.arg_idx, bufs.ink_gemm_cnt, group) == i32(
+                    wo_m_blocks - 1
+                ):
+                    if ctx.tid == i32(0):
+                        bufs.ink_gemm_cnt.store(group, i32(0))
+                    iod.signal_iod(
+                        rt.sync,
+                        iod.INK_IOD_EXP_DONE_BASE,
+                        wo_groups,
+                        group,
+                        wo_tag,
+                        ctx.tid,
+                    )
+
+        _run_wide_wo_units(
+            ctx, wid_wo, total_units, tiled_pending, _run_wide_direct_unit
+        )
+        return
+
     if signal_iod:
         wo_groups = H // ROWS
         wo_tag = iod.iod_step_pos_tag(step, site, sub_id=3)

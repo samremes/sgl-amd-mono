@@ -71,6 +71,19 @@ def _choose_splits(
     return min(pool, key=lambda s: (groups * s, s))
 
 
+def _choose_wide_proj_splits(
+    groups: int, m_blocks: int, k: int, *, max_units: int = 256
+) -> int:
+    """Largest divisor ``s`` of ``k // CHUNK`` keeping ``groups * m_blocks * s <= max_units`` (fallback 1)."""
+    chunks = -(-k // CHUNK)
+    grp_blks = groups * m_blocks
+    best = 1
+    for s in range(1, chunks + 1):
+        if chunks % s == 0 and grp_blks * s <= max_units:
+            best = s
+    return best
+
+
 def _choose_kv_splits(
     rows: int, hkv: int, is_global: bool, *, target_cus: int = 256
 ) -> int:
@@ -80,8 +93,10 @@ def _choose_kv_splits(
     return 1 << (raw.bit_length() - 1)
 
 
-def _choose_gate_tiled_splits(Hq: int, H: int, proj_splits: int) -> int:
-    """Largest divisor ``s <= proj_splits`` of ``H // 128`` keeping ``gate_attn`` resident (preferring ``Hq * s <= 64``)."""
+def _choose_gate_tiled_splits(Hq: int, H: int, proj_splits: int, rows: int = 0) -> int:
+    """Largest divisor ``s <= proj_splits`` of ``H // 128`` keeping ``gate_attn`` resident (or ``proj_splits`` above 32 rows)."""
+    if rows > TILED_RESIDENT_MAX_BATCH:
+        return proj_splits
     chunks = H // CHUNK
     best = 0
     for s in range(1, min(proj_splits, chunks) + 1):
@@ -223,12 +238,20 @@ class AttnConfig:
     def eff_proj_splits(self) -> int:
         if self.proj_splits is not None:
             return self.proj_splits
+        if self.rows > TILED_RESIDENT_MAX_BATCH:
+            m_blk = proj_m_block(self.rows, self.engine.q)
+            m_blocks = -(-self.rows // m_blk)
+            return _choose_wide_proj_splits(
+                self.total_proj_groups, m_blocks, self.c.hidden_size
+            )
         return _choose_splits(self.total_proj_groups, self.c.hidden_size, mtiles=2)
 
     @property
     def eff_wo_splits(self) -> int:
         if self.wo_splits is not None:
             return self.wo_splits
+        if self.rows > TILED_RESIDENT_MAX_BATCH:
+            return 1
         wo_groups = -(-self.c.hidden_size // ROWS)
         return _choose_splits(wo_groups, self.c.local_q_heads * HEAD_DIM, mtiles=1)
 
@@ -310,6 +333,12 @@ def buffers(cfg: AttnConfig) -> dict[str, Buffer]:
     proj_part = proj_splits * rows * total_groups * (HEAD_DIM + SIDE_MAX)
     wo_groups = -(-H // ROWS)
     wo_part = cfg.eff_wo_splits * rows * wo_groups * ROWS
+    if rows > TILED_RESIDENT_MAX_BATCH:
+        m_blk = proj_m_block(rows, cfg.engine.q)
+        m_blocks = -(-rows // m_blk)
+        proj_cnt = total_groups * (m_blocks + 1) + 2
+    else:
+        proj_cnt = total_groups + 1
     kv_splits = cfg.eff_kv_splits
     kv_table_elems = (
         (cfg.engine.requests + 1)
@@ -334,7 +363,7 @@ def buffers(cfg: AttnConfig) -> dict[str, Buffer]:
             "ink_gemm_part", DType.F32, Scope.DEVICE, max(proj_part, wo_part)
         ),
         "gemm_cnt": Buffer(
-            "ink_gemm_cnt", DType.I32, Scope.DEVICE, max(total_groups + 1, wo_groups)
+            "ink_gemm_cnt", DType.I32, Scope.DEVICE, max(proj_cnt, wo_groups)
         ),
     }
     if cfg.engine.sconv_track_enabled:
@@ -385,6 +414,13 @@ def proj_m_block(rows: int, q_width: int = 1) -> int | None:
     return (TILED_M_BLOCK // q_width) * q_width
 
 
+def wo_m_block(rows: int) -> int | None:
+    """M-chunk height for spatial ``attn_wo`` above 32 rows (32 for ``rows <= 64``, 64 above)."""
+    if rows <= TILED_RESIDENT_MAX_BATCH:
+        return None
+    return TILED_M_BLOCK if rows <= 64 else 64
+
+
 def _proj_resident(cfg: AttnConfig) -> tuple[bool, int]:
     if cfg.rows <= GEMV_MAX_BATCH:
         return True, cfg.c.hidden_size // CHUNK
@@ -427,9 +463,9 @@ def proj_stage_page(cfg: AttnConfig) -> Page:
 
 
 def wo_stage_page(cfg: AttnConfig) -> Page:
-    """LDS stage page for ``attn_wo`` (O(1) <= 18 KiB for ``rows > 32``)."""
-    m_block = TILED_M_BLOCK if cfg.rows > TILED_RESIDENT_MAX_BATCH else None
-    stage_rows = min(cfg.rows, TILED_M_BLOCK) if m_block is not None else cfg.rows
+    """LDS stage page for ``attn_wo`` (<= 36 KiB for ``rows > 32``)."""
+    m_block = wo_m_block(cfg.rows)
+    stage_rows = min(cfg.rows, m_block) if m_block is not None else cfg.rows
     _, wo_stage_chunks = _wo_resident(cfg)
     page = tiled.stage_page("ink_wo_stage", cfg.rows, wo_stage_chunks, m_block=m_block)
     min_wo_f32_bf16 = stage_rows * (ROWS + 4) * 2

@@ -22,6 +22,7 @@ import logging
 import math
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import torch
@@ -33,6 +34,7 @@ from sgl_amd_mono.inkling2.gfx950.models.inkling2.engine import (
     StateKind,
     build_tables,
 )
+from sgl_amd_mono.inkling2.gfx950.models.inkling2.model import use_two_shot_exchange
 from sgl_amd_mono.inkling2.gfx950.spec import DType, Scope
 
 from .binding import (
@@ -193,19 +195,47 @@ def _default_kv_table_width(context_len: int, kv_page_tokens: int) -> int:
     return max(1, math.ceil(context_len / max(1, kv_page_tokens)))
 
 
-def resolve_width_codec(
+@dataclass(frozen=True)
+class AllreducePolicy:
+    """Resolved per-width RS/AG codecs, two-shot flags, and shared per-mode ``PeerGroup`` codecs."""
+
+    rs_codecs: dict[int, LineCodec]
+    ag_codecs: dict[int, LineCodec]
+    two_shot: dict[int, bool]
+    one_shot_peer_codec: LineCodec
+    two_shot_peer_rs_codec: LineCodec
+    two_shot_peer_ag_codec: LineCodec
+
+    def peer_codecs(self, is_two_shot: bool) -> tuple[LineCodec, LineCodec]:
+        if is_two_shot:
+            return self.two_shot_peer_rs_codec, self.two_shot_peer_ag_codec
+        return self.one_shot_peer_codec, self.one_shot_peer_codec
+
+
+def resolve_width_allreduce(
     width: int,
     *,
     codec: LineCodec | str | None = None,
+    config: Inkling2Config | None = None,
+    two_shot: bool | None = None,
     environ: Mapping[str, str] | None = None,
-) -> LineCodec:
-    """Resolve the ``LineCodec`` for one decode width from explicit ``codec`` or ``SGLANG_AMD_MONO_INKLING2_INKLING2_ALLREDUCE``.
+) -> tuple[LineCodec, LineCodec, bool]:
+    """Resolve ``(rs_codec, ag_codec, use_two_shot)`` for one decode width from ``codec`` or ``SGLANG_AMD_MONO_INKLING2_INKLING2_ALLREDUCE``.
 
-    Supports ``"bf16"`` (default lossless), ``"int4"`` (QuickReduce INT4 across all widths),
-    and ``"auto"`` (``bf16`` for ``width < 64``, ``int4`` for ``width >= 64``).
+    Supports:
+    * ``"bf16"`` (default) / ``"auto"``: lossless ``1-shot BF16`` for ``w < 64``, lossless ``two_shot_bf16``
+      for ``w >= 64`` (when ``tp >= 4`` and ``groups % tp == 0``).
+    * ``"int4"``: ``two_shot_int4`` for ``w >= 64`` (``1-shot INT4`` for ``w < 64`` or when 2-shot unavailable).
+    * ``"bf16_int4"`` (alias ``"mixed"``): ``BF16 RS + INT4 AG`` for ``w >= 64`` when 2-shot is active
+      (lossless ``BF16`` otherwise).
     """
+    use_2s = (
+        use_two_shot_exchange(config, width, two_shot=two_shot)
+        if config is not None
+        else (bool(two_shot) if two_shot is not None else width >= 64)
+    )
     if isinstance(codec, LineCodec):
-        return codec
+        return codec, codec, use_2s
     env = os.environ if environ is None else environ
     raw = (
         codec
@@ -217,30 +247,70 @@ def resolve_width_codec(
         )
     )
     mode = str(raw).strip().lower()
-    if mode in ("", "bf16"):
-        return LineCodec.BF16
-    if mode == "int4":
-        return LineCodec.INT4
-    if mode in ("auto", "int4_wide"):
-        return LineCodec.INT4 if width >= 64 else LineCodec.BF16
+    if mode in ("", "bf16", "auto", "two_shot_bf16"):
+        return LineCodec.BF16, LineCodec.BF16, use_2s
+    if mode in ("int4", "two_shot_int4"):
+        return LineCodec.INT4, LineCodec.INT4, use_2s
+    if mode in ("bf16_int4", "mixed"):
+        if width >= 64 and use_2s:
+            return LineCodec.BF16, LineCodec.INT4, True
+        return LineCodec.BF16, LineCodec.BF16, use_2s
+    if mode == "int4_wide":
+        c = LineCodec.INT4 if width >= 64 else LineCodec.BF16
+        return c, c, use_2s
     raise ValueError(
-        f"unsupported Inkling-2 allreduce codec/policy {raw!r}; expected 'bf16', 'int4', or 'auto'"
+        f"unsupported Inkling-2 allreduce codec/policy {raw!r}; expected 'bf16', 'int4', 'bf16_int4', 'mixed', or 'auto'"
     )
+
+
+def resolve_width_codec(
+    width: int,
+    *,
+    codec: LineCodec | str | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> LineCodec:
+    """Resolve the primary (RS) ``LineCodec`` for one decode width from ``codec`` or ``SGLANG_AMD_MONO_INKLING2_INKLING2_ALLREDUCE``."""
+    return resolve_width_allreduce(width, codec=codec, environ=environ)[0]
 
 
 def resolve_allreduce_policy(
     widths: tuple[int, ...] | list[int],
     *,
     codec: LineCodec | str | None = None,
+    config: Inkling2Config | None = None,
+    two_shot: bool | None = None,
     environ: Mapping[str, str] | None = None,
-) -> tuple[dict[int, LineCodec], LineCodec]:
-    """Return ``(codecs_by_width, shared_peer_codec)`` so all widths share one ``PeerGroup``."""
-    codecs_by_w = {
-        int(w): resolve_width_codec(int(w), codec=codec, environ=environ)
-        for w in widths
-    }
-    peer_codec = max(codecs_by_w.values(), key=lambda c: LINE_DWORDS[c])
-    return codecs_by_w, peer_codec
+) -> AllreducePolicy:
+    """Resolve per-width ``(rs_codec, ag_codec, two_shot)`` and shared ``PeerGroup`` codecs."""
+    rs_codecs: dict[int, LineCodec] = {}
+    ag_codecs: dict[int, LineCodec] = {}
+    two_shot_map: dict[int, bool] = {}
+    for w in widths:
+        wi = int(w)
+        rs, ag, use_2s = resolve_width_allreduce(
+            wi, codec=codec, config=config, two_shot=two_shot, environ=environ
+        )
+        rs_codecs[wi] = rs
+        ag_codecs[wi] = ag
+        two_shot_map[wi] = use_2s
+
+    one_shot_rs = [rs_codecs[w] for w, is_2s in two_shot_map.items() if not is_2s]
+    two_shot_rs = [rs_codecs[w] for w, is_2s in two_shot_map.items() if is_2s]
+    two_shot_ag = [ag_codecs[w] for w, is_2s in two_shot_map.items() if is_2s]
+    return AllreducePolicy(
+        rs_codecs=rs_codecs,
+        ag_codecs=ag_codecs,
+        two_shot=two_shot_map,
+        one_shot_peer_codec=max(
+            one_shot_rs, key=lambda c: LINE_DWORDS[c], default=LineCodec.BF16
+        ),
+        two_shot_peer_rs_codec=max(
+            two_shot_rs, key=lambda c: LINE_DWORDS[c], default=LineCodec.BF16
+        ),
+        two_shot_peer_ag_codec=max(
+            two_shot_ag, key=lambda c: LINE_DWORDS[c], default=LineCodec.BF16
+        ),
+    )
 
 
 def peer_layout_key(derived: Any) -> tuple:
@@ -294,6 +364,8 @@ class Inkling2MonoRunner:
         aux_taps: tuple[int, ...] = (),
         bound_states: BoundStates | None = None,
         codecs_by_width: dict[int, LineCodec] | None = None,
+        ag_codecs_by_width: dict[int, LineCodec] | None = None,
+        two_shot_by_width: dict[int, bool] | None = None,
     ) -> None:
         self.model = model
         self.config = config
@@ -321,6 +393,14 @@ class Inkling2MonoRunner:
         self.bound_states = bound_states
         self.codecs_by_width: dict[int, LineCodec] = (
             dict(codecs_by_width) if codecs_by_width is not None else {}
+        )
+        self.ag_codecs_by_width: dict[int, LineCodec] = (
+            dict(ag_codecs_by_width)
+            if ag_codecs_by_width is not None
+            else dict(self.codecs_by_width)
+        )
+        self.two_shot_by_width: dict[int, bool] = (
+            dict(two_shot_by_width) if two_shot_by_width is not None else {}
         )
         self._state_sig: dict[tuple[StateKind, int], tuple] | None = (
             state_signature(bound_states.states) if bound_states is not None else None
@@ -838,26 +918,44 @@ def build_inkling2_runner(
         for w in widths
     }
 
-    # Share ONE max-width PeerGroup and ONE StepSession across all widths 1..max_width:
-    # peer_capacity_rows fixes attn_peer/moe_peer payload & flag offsets identically for every width,
-    # and shared_buffers pools non-peer device scratch to max(elements(grid)) across widths.
-    peer_capacity_rows = max(widths)
+    # Share ONE PeerGroup and ONE StepSession per exchange mode (1-shot <=32 vs 2-shot >=64):
+    # peer_capacity_rows = max(mode_widths) fixes peer offsets & flags identically within each group
+    # (9.04 MiB + 18.07 MiB = 27.11 MiB/rank at TP8 BF16), and shared_buffers pools device scratch across all widths.
     codec_spec = (
         codec
         if codec is not None
         else getattr(ctx, "allreduce", getattr(ctx, "codec", None))
     )
-    codecs_by_w, peer_codec = resolve_allreduce_policy(widths, codec=codec_spec)
+    two_shot_spec = getattr(ctx, "two_shot", None)
+    policy = resolve_allreduce_policy(
+        widths, codec=codec_spec, config=config, two_shot=two_shot_spec
+    )
+    one_shot_widths = [w for w in widths if not policy.two_shot[w]]
+    two_shot_widths = [w for w in widths if policy.two_shot[w]]
+    cap_by_mode = {
+        False: max(one_shot_widths) if one_shot_widths else max(widths),
+        True: max(two_shot_widths) if two_shot_widths else max(widths),
+    }
+    mode_args: dict[int, dict[str, Any]] = {}
+    for w in widths:
+        is_2s = policy.two_shot[w]
+        p_rs, p_ag = policy.peer_codecs(is_2s)
+        mode_args[w] = {
+            "codec": policy.rs_codecs[w],
+            "ag_codec": policy.ag_codecs[w],
+            "two_shot": is_2s,
+            "peer_capacity_rows": cap_by_mode[is_2s],
+            "peer_codec": p_rs,
+            "peer_ag_codec": p_ag,
+        }
 
     specs_by_w = {
         w: make_tape_spec(
             engines[w],
             cu_lds_bytes=cu_lds_bytes,
-            codec=codecs_by_w[w],
-            peer_capacity_rows=peer_capacity_rows,
-            peer_codec=peer_codec,
             embed_vocab_local=bound_w.embed_vocab_local,
             embed_vocab_offset=embed_offset_arg,
+            **mode_args[w],
         )[0]
         for w in widths
     }
@@ -882,6 +980,7 @@ def build_inkling2_runner(
             peers_by_width[w] = peer_groups_by_key[lkey]
 
     shared_buffers: dict[str, torch.Tensor] | None = None
+    per_session_flag_names = ("ink_attn_flags", "moe_exp_ready")
     if all(hasattr(spec, "buffers") for spec in specs_by_w.values()):
         max_elems: dict[str, tuple[DType, int]] = {}
         for spec in specs_by_w.values():
@@ -899,12 +998,14 @@ def build_inkling2_runner(
         shared_buffers = {
             name: torch.zeros(elems, dtype=rtm.TORCH_DTYPES[dtype], device=device)
             for name, (dtype, elems) in max_elems.items()
+            if name not in per_session_flag_names
         }
 
     sessions: dict[int, Any] = {}
     stagers: dict[int, DecodeInputStager] = {}
     weight_tables = build_tables(bound_w.weights, {}, device=device)
     shared_steps: dict[tuple, Any] = {}
+    session_buffers_by_key: dict[tuple, dict[str, torch.Tensor]] = {}
 
     for w in widths:
         lkey = layout_key_by_w.get(w, ("tp1",))
@@ -915,15 +1016,22 @@ def build_inkling2_runner(
             "peers": peers_by_width.get(w),
             "shared_step": shared_steps.get(lkey),
             "rank": rank,
-            "codec": codecs_by_w[w],
-            "peer_capacity_rows": peer_capacity_rows,
-            "peer_codec": peer_codec,
             "embed_vocab_local": bound_w.embed_vocab_local,
             "embed_vocab_offset": embed_offset_arg,
             "timeout_seconds": float(ctx.deadline_s),
+            **mode_args[w],
         }
         if shared_buffers is not None:
-            sess_kw["shared_buffers"] = shared_buffers
+            if lkey not in session_buffers_by_key:
+                buf_pool = dict(shared_buffers)
+                for fname in per_session_flag_names:
+                    if fname in max_elems:
+                        dt, elems = max_elems[fname]
+                        buf_pool[fname] = torch.zeros(
+                            elems, dtype=rtm.TORCH_DTYPES[dt], device=device
+                        )
+                session_buffers_by_key[lkey] = buf_pool
+            sess_kw["shared_buffers"] = session_buffers_by_key[lkey]
         sess = inkling2_session(engines[w], **sess_kw)
         if lkey not in shared_steps:
             shared_steps[lkey] = sess.session
@@ -943,11 +1051,9 @@ def build_inkling2_runner(
         sessions[w].launch = compile_inkling2(
             engines[w],
             cu_lds_bytes=cu_lds_bytes,
-            codec=codecs_by_w[w],
-            peer_capacity_rows=peer_capacity_rows,
-            peer_codec=peer_codec,
             embed_vocab_local=bound_w.embed_vocab_local,
             embed_vocab_offset=embed_offset_arg,
+            **mode_args[w],
         )
 
     return Inkling2MonoRunner(
@@ -963,7 +1069,9 @@ def build_inkling2_runner(
         kv_table_width=kv_table_width,
         tokens_per_request=q,
         aux_taps=aux_taps,
-        codecs_by_width=codecs_by_w,
+        codecs_by_width=policy.rs_codecs,
+        ag_codecs_by_width=policy.ag_codecs,
+        two_shot_by_width=policy.two_shot,
     )
 
 
@@ -1010,10 +1118,12 @@ __all__ = [
     "SPEC_NAME",
     "TP_SIZES",
     "WIDTHS",
+    "AllreducePolicy",
     "Inkling2MonoRunner",
     "build_inkling2_runner",
     "make_spec",
     "peer_layout_key",
     "resolve_allreduce_policy",
+    "resolve_width_allreduce",
     "resolve_width_codec",
 ]
