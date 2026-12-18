@@ -34,7 +34,7 @@ from ... import formats
 from ... import runtime_core as rtm
 from ...blocks import act, exchange, gemv, mem, mx, select, tiled
 from ...blocks.dpp import wave_fmax_dpp
-from ...blocks.mxfp8 import Mxfp8ShuffledMx, ShuffledMxGemv
+from ...blocks.mxfp8 import Mxfp8BurstReader, Mxfp8ShuffledMx, ShuffledMxGemv
 from ...blocks.pipeline import pipelined
 from ...blocks.primitives import LANES, THREADS, WAVES, f32, i32
 from ...runtime_iod import IodFlags
@@ -83,6 +83,18 @@ WIDE_BATCH_TILE = 32
 WIDE_SLICE_CHUNKS = 3
 """K-chunks per double-buffered LDS stage slice for wide (``rows > 32``) ``moe_up`` / ``moe_down``."""
 
+WIDE_M16_TOKENS = 16
+"""Fast-path token tile width for wide worklist items with ``n <= 16``."""
+
+WIDE_M16_UP_SLICE_CHUNKS = 9
+"""K-chunks per ping-pong LDS slice in wide ``M=16`` A8W4 ``moe_up`` (4 slices @ H=4608, 48 KiB)."""
+
+WIDE_M16_DOWN_SLICE_CHUNKS = 18
+"""K-chunks in single-buffered LDS stage for wide ``M=16`` A8W4 ``moe_down`` (1 slice @ I=2304, 44 KiB)."""
+
+WIDE_M32_SLICE_CHUNKS = 5
+"""K-chunks per ping-pong LDS slice in wide ``M=32`` (``17 <= n <= 32``) A8W4 (48 KiB)."""
+
 MAX_DOWN_K_SPLITS = 24
 """Max Split-K slices supported by bitmask/split counters in ``moe_down``."""
 
@@ -115,10 +127,35 @@ MT2_UP_DEPTH = 6
 MT2_DOWN_DEPTH = 6
 """In-flight K chunks for mtiles=2 A8W4 ``moe_down`` software pipelining."""
 
+MT2_FP8_UP_DEPTH = 6
+"""In-flight K chunks for mtiles=2 A8W8 ``moe_up`` software pipelining."""
+
+MT2_FP8_DOWN_DEPTH = 6
+"""In-flight K chunks for mtiles=2 A8W8 ``moe_down`` software pipelining."""
+
+FP8_WIDE_SWIZZLE_XOR = False
+"""Whether wide MXFP8 LDS activation staging uses power-of-2 XOR swizzle (32 vecs, stride 10/chunk) vs ``x8_cf_row_vecs`` (30 vecs)."""
+
 
 def x8_cf_row_vecs(chunks: int) -> int:
     """Least 16-byte-unit LDS row stride >= ``chunks * 9`` that is ``2 mod 4`` (zero ``ds_read_b128`` conflicts)."""
     return tiled.conflict_free_units(chunks * (tiled.MX_ROW // 8))
+
+
+def _x8_stage_vecs(
+    slice_chunks: int, *, conflict_free: bool = False, swizzle_xor: bool = False
+) -> int:
+    """16-byte-unit LDS row stride for ``_gather_x8_slice_lds`` and MXFP8 readers."""
+    if swizzle_xor:
+        if slice_chunks == 3:
+            return 32
+        if slice_chunks == 1:
+            return 16
+    return (
+        x8_cf_row_vecs(slice_chunks)
+        if conflict_free
+        else (tiled.mx_row_stride(slice_chunks) // 8)
+    )
 
 
 def use_mt2_fp4(hidden_size: int, local_inter_dim: int, batch: int) -> bool:
@@ -130,9 +167,23 @@ def use_mt2_fp4(hidden_size: int, local_inter_dim: int, batch: int) -> bool:
     )
 
 
+def use_mt2_fp8_wide(hidden_size: int, local_inter_dim: int, batch: int) -> bool:
+    """Whether ``(H, I, B)`` uses the mtiles=2 A8W8 MXFP8 wide ``moe_up`` / ``moe_down`` kernels."""
+    return (
+        (batch > WIDE_BATCH_TILE)
+        and (hidden_size % DOWN_ROWS_128 == 0)
+        and (local_inter_dim % tiled.ROWS == 0)
+    )
+
+
 def can_fuse_fp4_moe(hidden_size: int, local_inter_dim: int, batch: int) -> bool:
     """Whether MXFP4 ``moe_up -> moe_down`` can fuse inside ``island_b`` with 0 ``Sync.GRID``."""
     return bool(rtm.IOD_SYNC) and use_mt2_fp4(hidden_size, local_inter_dim, batch)
+
+
+def can_fuse_fp8_moe(hidden_size: int, local_inter_dim: int, batch: int) -> bool:
+    """Whether wide MXFP8 ``moe_up -> moe_down`` can fuse inside ``island_c`` with 0 ``Sync.GRID``."""
+    return bool(rtm.IOD_SYNC) and use_mt2_fp8_wide(hidden_size, local_inter_dim, batch)
 
 
 def use_iod_exp_ready(local_experts: int, batch: int, top_k: int) -> bool:
@@ -184,6 +235,28 @@ def router_plan(
     splits = 1
     for s in range(1, max_s + 1):
         if chunks % s == 0 and groups * s <= max_units:
+            splits = s
+    return tiled.SplitK(num_experts, hidden_size, splits)
+
+
+def wide_router_plan(num_experts: int, hidden_size: int, batch: int) -> tiled.SplitK:
+    """M-aware Split-K plan for wide (``batch > 32``) BF16 router GEMM ``[B, H] @ [E, H].T``.
+
+    Keeps total GEMM work units ``m_blocks * groups * splits`` within a single wave of the
+    ``X_READY``-covered worker pool while leaving idle CUs for overlapped ``quantize_x8_row``
+    (e.g. ``splits = 12, 6, 4, 4`` at ``B = 64, 128, 192, 256`` for ``E=384, H=4608``).
+    """
+    base_plan = router_plan(num_experts, hidden_size)
+    m_blocks = -(-batch // WIDE_BATCH_TILE)
+    eff_pool = min(MAX_ROUTER_UNITS, max(m_blocks * base_plan.units, batch))
+    target_units = max(eff_pool - batch, (eff_pool * 3) // 4)
+    chunks = -(-hidden_size // tiled.CHUNK)
+    max_s = min(
+        base_plan.splits, max(1, target_units // max(1, m_blocks * base_plan.groups))
+    )
+    splits = 1
+    for s in range(1, max_s + 1):
+        if chunks % s == 0:
             splits = s
     return tiled.SplitK(num_experts, hidden_size, splits)
 
@@ -376,6 +449,7 @@ def moe_buffers(
     E_loc = config.local_experts
     K = config.top_k
     plan = router_plan(E, H)
+    r_plan = wide_router_plan(E, H, B) if B > WIDE_BATCH_TILE else plan
     out_groups = H // tiled.ROWS
     max_items = max_local_items(E_loc, B, K)
     down_s = down_k_splits(H, I, B)
@@ -401,7 +475,7 @@ def moe_buffers(
     elif B <= WIDE_BATCH_TILE:
         router_cnt_count = plan.groups
     else:
-        router_cnt_count = (plan.groups * (m_blocks + 1) + 1) * ROUTER_CNT_STRIDE
+        router_cnt_count = (plan.groups * (m_blocks + 1) + 9) * ROUTER_CNT_STRIDE
     mt2_fp4 = use_mt2_fp4(H, I, B)
     exp_cnt_count = max(1, max_items * ROUTER_CNT_STRIDE) if mt2_fp4 else 1
     exp_ready_count = (
@@ -412,7 +486,7 @@ def moe_buffers(
     return {
         "moe_x": Buffer("moe_x", DType.BF16, Scope.DEVICE, B * H),
         "moe_router_part": Buffer(
-            "moe_router_part", DType.F32, Scope.DEVICE, plan.partial_count(B)
+            "moe_router_part", DType.F32, Scope.DEVICE, max(1, r_plan.partial_count(B))
         ),
         "moe_logits": Buffer("moe_logits", DType.F32, Scope.DEVICE, B * plan.padded),
         "moe_router_cnt": Buffer(
@@ -447,11 +521,24 @@ def moe_pages(config: Inkling2Config, engine: Inkling2Engine) -> dict[str, Page]
     if B > WIDE_BATCH_TILE:
         chunks_h = -(-H // tiled.CHUNK)
         chunks_i = -(-I // tiled.CHUNK)
-        slice_c = min(WIDE_SLICE_CHUNKS, max(chunks_h, chunks_i))
+        slice_c = min(
+            WIDE_M32_SLICE_CHUNKS if mt2_fp4 else WIDE_SLICE_CHUNKS,
+            max(chunks_h, chunks_i),
+        )
         slice_vecs = max(x8_cf_row_vecs(slice_c), tiled.mx_row_stride(slice_c) // 8)
         dbl_slice_bf16 = 2 * (
             gather_bytes_rows(slice_vecs * 16, WIDE_EXPERT_TOKENS) // 2
         )
+        if mt2_fp4:
+            m16_up_c = min(WIDE_M16_UP_SLICE_CHUNKS, chunks_h)
+            m16_dn_c = min(WIDE_M16_DOWN_SLICE_CHUNKS, chunks_i)
+            m16_up_bf16 = 2 * (
+                gather_bytes_rows(x8_cf_row_vecs(m16_up_c) * 16, WIDE_M16_TOKENS) // 2
+            )
+            m16_dn_bf16 = (
+                gather_bytes_rows(x8_cf_row_vecs(m16_dn_c) * 16, WIDE_M16_TOKENS) // 2
+            )
+            dbl_slice_bf16 = max(dbl_slice_bf16, m16_up_bf16, m16_dn_bf16)
         router_stage_bf16 = tiled.stage_page("moe_xs", WIDE_BATCH_TILE).count
         route_score_bf16 = WAVES * (-(-config.num_experts // 32) * 32) * 2
         emask_bf16 = (E_loc * (mask_words(B) + 1)) * 2
@@ -703,10 +790,21 @@ def _wide_unit_bounds(wid, workers, total_units):
 
 @flyc.jit
 def _router_gemm_wide_all(
-    ctx, rt, pages, bufs, plan, weights, B: int, H: int, m_blocks: int, tag0
+    ctx,
+    rt,
+    pages,
+    bufs,
+    plan,
+    weights,
+    B: int,
+    H: int,
+    m_blocks: int,
+    tag0,
+    workers_cap=None,
 ):
     total_units = m_blocks * plan.units
-    w_cap = fx.min(i32(total_units), ctx.workers)
+    pool = ctx.workers if workers_cap is None else workers_cap
+    w_cap = fx.min(i32(total_units), pool)
     wid = _rfl_i32(ctx.worker)
     if wid < w_cap:
         lo, hi = _wide_unit_bounds(wid, w_cap, i32(total_units))
@@ -722,7 +820,7 @@ def _router_gemm_impl(ctx, rt, pages, bufs, site, step):
     B = rt.ink_rows
     H = rt.ink_hidden
     E = rt.ink_experts
-    plan = router_plan(E, H)
+    plan = wide_router_plan(E, H, B) if B > WIDE_BATCH_TILE else router_plan(E, H)
     assert plan.groups <= MAX_IOD_ROUTER_UNITS, (
         f"router groups {plan.groups} > {MAX_IOD_ROUTER_UNITS}"
     )
@@ -1502,13 +1600,34 @@ def _finalize_wide_worklist(
     tag1,
     sig_iod: bool,
 ):
-    """Arrive across all wide routing CTAs; last arriver emits skew-split worklist and signals ``tag1``."""
-    seen = tiled.arrive(
-        ctx, pages.moe_route_lds, bufs.moe_router_cnt, i32(work_cnt_idx)
-    )
-    if seen == expected_ctas - i32(1):
-        if ctx.tid == i32(0):
-            bufs.moe_router_cnt.store(i32(work_cnt_idx), i32(0))
+    """2-level bucketed arrival across wide routing CTAs; last arriver emits skew-split worklist and signals ``tag1``."""
+    rtm.wait_stores()
+    fx.barrier()
+    if ctx.tid == i32(0):
+        win_l = i32(0)
+        if expected_ctas > i32(8):
+            wid = _rfl_i32(ctx.worker)
+            bucket = wid & i32(7)
+            sub_cnt = i32(work_cnt_idx) + (bucket + i32(1)) * i32(ROUTER_CNT_STRIDE)
+            exp_b = (expected_ctas - i32(1) - bucket) // i32(8) + i32(1)
+            act_b = fx.min(expected_ctas, i32(8))
+            seen_b = bufs.moe_router_cnt.atomic_add(sub_cnt, i32(1))
+            if seen_b == exp_b - i32(1):
+                bufs.moe_router_cnt.store(sub_cnt, i32(0))
+                seen_root = bufs.moe_router_cnt.atomic_add(i32(work_cnt_idx), i32(1))
+                if seen_root == act_b - i32(1):
+                    bufs.moe_router_cnt.store(i32(work_cnt_idx), i32(0))
+                    win_l = i32(1)
+        else:
+            seen_root = bufs.moe_router_cnt.atomic_add(i32(work_cnt_idx), i32(1))
+            if seen_root == expected_ctas - i32(1):
+                bufs.moe_router_cnt.store(i32(work_cnt_idx), i32(0))
+                win_l = i32(1)
+        pages.moe_route_lds[i32(0)] = win_l
+    fx.barrier()
+    is_last = _rfl_i32(pages.moe_route_lds[i32(0)])
+    fx.memory_fence(syncscope=rtm.WORKGROUP, ordering=fx.AtomicOrdering.Acquire)
+    if is_last != i32(0):
         _build_hbm_worklist(ctx, pages, bufs, B, E_loc, K)
         if fx.const_expr(sig_iod):
             iod.signal_iod(
@@ -1533,6 +1652,122 @@ def _finish_route_row(
 
 
 @flyc.jit
+def _router_wide_exec(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    site,
+    step,
+    B: int,
+    H: int,
+    poll_count: int,
+    tag0,
+    tag1,
+    sig_iod: bool,
+    wave,
+    lane,
+):
+    """Wide (``B > 32``) router GEMM with M-aware splits, zero-atomic ``quantize_x8_row`` overlap,
+    4-wave ``_route_row_ep_wave``, and 2-level ``_finalize_wide_worklist``."""
+    E = rt.ink_experts
+    base_plan = router_plan(E, H)
+    wplan = wide_router_plan(E, H, B)
+    m_blocks = -(-B // WIDE_BATCH_TILE)
+    safe_cap = max(m_blocks * base_plan.units, B)
+    pool = fx.min(ctx.workers, i32(safe_cap))
+    wid = _rfl_i32(ctx.worker)
+    work_cnt_idx = base_plan.groups * (m_blocks + 1) * ROUTER_CNT_STRIDE
+    total_gemm_units = m_blocks * wplan.units
+    weights = tiled.Weights(
+        ink_engine.weight(rt, WeightKind.MOE_GATE, site.position), E, H
+    )
+
+    if wid < pool:
+        w_gemm = fx.min(i32(total_gemm_units), pool)
+        w_quant = pool - w_gemm
+        n_pre = fx.min(i32(B), w_quant)
+        n_route = fx.min(i32(-(-B // WAVES)), pool)
+        route_on_top = (n_route <= w_quant) & (w_quant > i32(0))
+        if w_quant > i32(0):
+            if wid < w_gemm:
+                _router_gemm_wide_all(
+                    ctx,
+                    rt,
+                    pages,
+                    bufs,
+                    wplan,
+                    weights,
+                    B,
+                    H,
+                    m_blocks,
+                    tag0,
+                    workers_cap=w_gemm,
+                )
+                for row in range(n_pre + wid, i32(B), w_gemm):
+                    quantize_x8_row(ctx.tid, row, H, bufs.moe_x, bufs.moe_x8)
+            else:
+                q_row = wid - w_gemm
+                if q_row < i32(B):
+                    quantize_x8_row(ctx.tid, q_row, H, bufs.moe_x, bufs.moe_x8)
+            rtm.wait_stores()
+        else:
+            _router_gemm_wide_all(
+                ctx,
+                rt,
+                pages,
+                bufs,
+                wplan,
+                weights,
+                B,
+                H,
+                m_blocks,
+                tag0,
+                workers_cap=pool,
+            )
+            for row in range(wid, i32(B), pool):
+                quantize_x8_row(ctx.tid, row, H, bufs.moe_x, bufs.moe_x8)
+            rtm.wait_stores()
+
+        r_active = (
+            ((wid >= w_gemm) & (wid < w_gemm + n_route))
+            if route_on_top
+            else (wid < n_route)
+        )
+        r_idx = (wid - w_gemm) if route_on_top else wid
+        if r_active:
+            iod.poll_iod_range(
+                ctx,
+                rt,
+                pages.control,
+                iod.INK_IOD_ROUTE_READY_BASE + 1,
+                poll_count,
+                4,
+                tag0,
+            )
+            for r_base in range(r_idx * i32(WAVES), i32(B), n_route * i32(WAVES)):
+                row = r_base + wave
+                if row < i32(B):
+                    _route_row_ep_wave(ctx, rt, pages, bufs, site, row, wave, lane)
+            rtm.wait_stores()
+        expected_ctas = fx.min(w_gemm + i32(B), pool) if (w_quant > i32(0)) else pool
+        if wid < expected_ctas:
+            _finalize_wide_worklist(
+                ctx,
+                rt,
+                pages,
+                bufs,
+                B,
+                rt.ink_local_experts,
+                rt.ink_top_k,
+                work_cnt_idx,
+                expected_ctas,
+                tag1,
+                sig_iod,
+            )
+
+
+@flyc.jit
 def _router_non_overlapped(
     ctx,
     rt,
@@ -1549,10 +1784,27 @@ def _router_non_overlapped(
     wave,
     lane,
 ):
+    if fx.const_expr(B > WIDE_BATCH_TILE):
+        _router_wide_exec(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            site,
+            step,
+            B,
+            H,
+            poll_count,
+            tag0,
+            tag1,
+            sig_iod,
+            wave,
+            lane,
+        )
+        return
     _router_gemm_impl(ctx, rt, pages, bufs, site, step)
     for row in range(ctx.worker, i32(B), ctx.workers):
         quantize_x8_row(ctx.tid, row, H, bufs.moe_x, bufs.moe_x8)
-    # Drain all 4 waves' moe_x8 stores before poll_iod_range's barrier and wave-0 ROUTE_READY signaling.
     rtm.wait_stores()
     if ctx.worker < i32(B):
         iod.poll_iod_range(
@@ -1567,25 +1819,6 @@ def _router_non_overlapped(
     for row in range(ctx.worker, i32(B), ctx.workers):
         _finish_route_row(ctx, rt, pages, bufs, site, row, B, tag1, sig_iod, wave, lane)
         fx.barrier()
-    if fx.const_expr(B > WIDE_BATCH_TILE):
-        n_route = fx.min(i32(B), ctx.workers)
-        if ctx.worker < n_route:
-            plan = router_plan(rt.ink_experts, H)
-            m_blocks = -(-B // WIDE_BATCH_TILE)
-            work_cnt_idx = plan.groups * (m_blocks + 1) * ROUTER_CNT_STRIDE
-            _finalize_wide_worklist(
-                ctx,
-                rt,
-                pages,
-                bufs,
-                B,
-                rt.ink_local_experts,
-                rt.ink_top_k,
-                work_cnt_idx,
-                n_route,
-                tag1,
-                sig_iod,
-            )
 
 
 @flyc.jit
@@ -1784,15 +2017,15 @@ def _gather_x8_slice_lds(
     live_rows=None,
     *,
     conflict_free: bool = False,
+    swizzle_xor: bool = False,
     max_rows: int = tiled.TILE,
 ):
     """DMA ``live_rows`` (up to ``max_rows``) gathered rows of ``slice_chunks`` contiguous MXFP8 chunks
-    starting at ``chunk_start`` into ``page`` (conflict-free ``2 mod 4`` stride when ``conflict_free``)."""
+    starting at ``chunk_start`` into ``page`` (conflict-free ``2 mod 4`` stride or power-of-2 XOR swizzle)."""
     src_slice_vecs = slice_chunks * (tiled.MX_ROW // 8)
-    dst_row_vecs = (
-        x8_cf_row_vecs(slice_chunks)
-        if conflict_free
-        else (tiled.mx_row_stride(slice_chunks) // 8)
+    use_xor = swizzle_xor and (slice_chunks in (1, 3))
+    dst_row_vecs = _x8_stage_vecs(
+        slice_chunks, conflict_free=conflict_free, swizzle_xor=swizzle_xor
     )
     global_ptr, shared_ptr = (
         ir.Type.parse("!llvm.ptr<1>"),
@@ -1805,11 +2038,21 @@ def _gather_x8_slice_lds(
 
     def _issue_tx(tx, r_off):
         token, vector = fx.idx2crd(tx, ownership).unpack()
-        src_vec = (
-            fx.min(vector, i32(src_slice_vecs - 1))
-            if dst_row_vecs > src_slice_vecs
-            else vector
-        )
+        if fx.const_expr(use_xor):
+            raw_lds = vector ^ (token & i32(15))
+            if fx.const_expr(slice_chunks == 3):
+                adj = (raw_lds >= i32(10)).select(i32(1), i32(0)) + (
+                    raw_lds >= i32(20)
+                ).select(i32(1), i32(0))
+                src_vec = fx.min(raw_lds - adj, i32(src_slice_vecs - 1))
+            else:
+                src_vec = fx.min(raw_lds, i32(src_slice_vecs - 1))
+        else:
+            src_vec = (
+                fx.min(vector, i32(src_slice_vecs - 1))
+                if dst_row_vecs > src_slice_vecs
+                else vector
+            )
         address = (
             base
             + fx.Int64(rows(token)) * fx.Int64(src_row_bytes)
@@ -1968,11 +2211,94 @@ def _situ(gate, up, gate_cap: float, up_cap: float):
     return g * u
 
 
+def _situ_batch(gates, ups, gate_cap: float, up_cap: float):
+    if gate_cap == 4.0 and up_cap == 25.0:
+        return act.situ_batch(gates, ups)
+    return [_situ(g, u, gate_cap, up_cap) for g, u in zip(gates, ups)]
+
+
+class _WideMxfp4ShuffledMx(tiled.Mxfp4ShuffledMx):
+    """``tiled.Mxfp4ShuffledMx`` with independent ``data_policy`` and ``scale_policy``."""
+
+    def __init__(
+        self,
+        tensor,
+        scale,
+        rows: int,
+        cols: int,
+        data_policy: mem.CachePolicy = mem.CachePolicy.CACHED,
+        scale_policy: mem.CachePolicy = mem.CachePolicy.CACHED,
+        gate_up: int = 0,
+    ):
+        super().__init__(tensor, scale, rows, cols, policy=data_policy, gate_up=gate_up)
+        self.scale_policy = scale_policy
+
+    def _scale(self, matrix, key, row, pair: int, group, mask):
+        for m, r, p, dword in self._pairs:
+            if m is matrix and r is key and p == pair:
+                return dword
+        at = (
+            ((row >> i32(5)) * i32(self.groups8 // 8) + i32(pair)) * i32(64)
+            + group * i32(tiled.TILE)
+            + (row & i32(15))
+        )
+        if mask is None:
+            dword = mem.load(matrix.scale, at, fx.Int32, 1, self.scale_policy)
+        else:
+            dwords = self.stored * self.groups8 // 4
+            dword = mem.load(
+                matrix.scale,
+                mask.select(at, i32(dwords)),
+                fx.Int32,
+                1,
+                self.scale_policy,
+                extent=dwords,
+            )
+        self._pairs.append((matrix, key, pair, dword))
+        return dword
+
+
+class _WideMxfp8ShuffledMx(Mxfp8ShuffledMx):
+    """``Mxfp8ShuffledMx`` with independent ``data_policy`` and ``scale_policy``."""
+
+    def __init__(
+        self,
+        tensor,
+        scale,
+        rows: int,
+        cols: int,
+        data_policy: mem.CachePolicy = mem.CachePolicy.CACHED,
+        scale_policy: mem.CachePolicy = mem.CachePolicy.CACHED,
+        gate_up: int = 0,
+    ):
+        super().__init__(tensor, scale, rows, cols, policy=data_policy, gate_up=gate_up)
+        self.scale_policy = scale_policy
+
+    def _scale_load(self, matrix, row, pair, group, mask):
+        at = self.scale_dword_offset(row, pair, group)
+        if mask is None:
+            return mem.load(matrix.scale, at, fx.Int32, 1, self.scale_policy)
+        dwords = self.stored * self.groups8 // 4
+        return mem.load(
+            matrix.scale,
+            mask.select(at, i32(dwords)),
+            fx.Int32,
+            1,
+            self.scale_policy,
+            extent=dwords,
+        )
+
+
 def _make_up_weights(
-    rt, site, use_mxfp8: bool, policy: mem.CachePolicy = mem.CachePolicy.NT
+    rt,
+    site,
+    use_mxfp8: bool,
+    policy: mem.CachePolicy = mem.CachePolicy.NT,
+    scale_policy: mem.CachePolicy | None = None,
 ):
     I = rt.ink_inter
     H = rt.ink_hidden
+    s_pol = policy if scale_policy is None else scale_policy
     pad = (
         getattr(rt, "ink_fp8_gate_up_pad", rt.ink_gate_up_pad)
         if use_mxfp8
@@ -1981,7 +2307,15 @@ def _make_up_weights(
     w13 = ink_engine.weight(rt, WeightKind.MOE_W13, site.position)
     w13s = ink_engine.weight(rt, WeightKind.MOE_W13_SCALE, site.position)
     if use_mxfp8:
+        if s_pol != policy:
+            return _WideMxfp8ShuffledMx(
+                w13, w13s, 2 * I, H, data_policy=policy, scale_policy=s_pol, gate_up=pad
+            )
         return Mxfp8ShuffledMx(w13, w13s, 2 * I, H, policy=policy, gate_up=pad)
+    if s_pol != policy:
+        return _WideMxfp4ShuffledMx(
+            w13, w13s, 2 * I, H, data_policy=policy, scale_policy=s_pol, gate_up=pad
+        )
     return tiled.Mxfp4ShuffledMx(w13, w13s, 2 * I, H, policy=policy, gate_up=pad)
 
 
@@ -2157,6 +2491,7 @@ def _quantize_act_lds_group(
     width: int,
     direct_act8: bool = False,
     max_tokens: int = EXPERT_TOKENS,
+    swizzle_act_lds: bool = False,
 ):
     """Quantize staged ``[n_live, width]`` FP32 values in ``pages.moe_act_lds`` into ``bufs.moe_act8``."""
     cols_per_tok = width // 8
@@ -2178,7 +2513,15 @@ def _quantize_act_lds_group(
         safe_q = in_range.select(t_q, i32(0)) if in_range is not None else t_q
         tok_j, col8 = fx.idx2crd(safe_q, q_layout).unpack()
         safe_j = (tok_j < n_live).select(tok_j, i32(0))
-        vals = [act_2d[safe_j, col8 * i32(8) + i32(e)] for e in range(8)]
+        if fx.const_expr(swizzle_act_lds and width == 64):
+            lds_col8 = col8 ^ (
+                ((safe_j & i32(3)) << i32(1)) | ((safe_j & i32(4)) >> i32(2))
+            )
+        elif fx.const_expr(swizzle_act_lds and width == 32):
+            lds_col8 = col8 ^ (safe_j & i32(3))
+        else:
+            lds_col8 = col8
+        vals = [act_2d[safe_j, lds_col8 * i32(8) + i32(e)] for e in range(8)]
         words, code = mx.mxfp8_lanes(vals)
         do_store = (
             (tok_j < n_live) if in_range is None else (in_range & (tok_j < n_live))
@@ -2454,9 +2797,11 @@ def _up_unit_mx_32_wide(
         j_tok = i32(t * tiled.TILE) + j
         if (~is_up) & (j_tok < n_live):
             r0 = first + quad * i32(4)
+            up_es = [act_2d[j_tok, col32 + i32(e)] for e in range(4)]
+            g_es = [out_vs[t][e] for e in range(4)]
+            vals = _situ_batch(g_es, up_es, gate_cap, up_cap)
             for e in fx.range_constexpr(4):
-                up_e = act_2d[j_tok, col32 + i32(e)]
-                val = _situ(out_vs[t][e], up_e, gate_cap, up_cap)
+                val = vals[e]
                 if fx.const_expr(ragged):
                     val = (r0 + i32(e) < i32(I)).select(val, f32(0.0))
                 act_2d[j_tok, col32 + i32(e)] = val
@@ -2474,6 +2819,1680 @@ def _up_unit_mx_32_wide(
         max_tokens=WIDE_EXPERT_TOKENS,
     )
     fx.barrier()
+
+
+def _make_up_fp8_reader(
+    rt,
+    site,
+    policy: mem.CachePolicy = mem.CachePolicy.CACHED,
+    scale_policy: mem.CachePolicy | None = None,
+) -> Mxfp8BurstReader:
+    I = rt.ink_inter
+    H = rt.ink_hidden
+    s_pol = policy if scale_policy is None else scale_policy
+    pad = getattr(rt, "ink_fp8_gate_up_pad", rt.ink_gate_up_pad)
+    w13 = ink_engine.weight(rt, WeightKind.MOE_W13, site.position)
+    w13s = ink_engine.weight(rt, WeightKind.MOE_W13_SCALE, site.position)
+    return Mxfp8BurstReader(
+        w13, w13s, 2 * I, H, data_policy=policy, scale_policy=s_pol, gate_up=pad
+    )
+
+
+def _make_down_fp8_reader(
+    rt,
+    site,
+    policy: mem.CachePolicy = mem.CachePolicy.CACHED,
+    scale_policy: mem.CachePolicy | None = None,
+) -> Mxfp8BurstReader:
+    H = rt.ink_hidden
+    I = rt.ink_inter
+    s_pol = policy if scale_policy is None else scale_policy
+    w2 = ink_engine.weight(rt, WeightKind.MOE_W2, site.position)
+    w2s = ink_engine.weight(rt, WeightKind.MOE_W2_SCALE, site.position)
+    return Mxfp8BurstReader(w2, w2s, H, I, data_policy=policy, scale_policy=s_pol)
+
+
+def _read_mx_b_cf(
+    tok_c, c_idx: int, cur_c: int, page_x, px_i32, quad, *, swizzle_xor: bool
+):
+    use_xor = swizzle_xor and (cur_c in (1, 3))
+    dst_rv = _x8_stage_vecs(cur_c, conflict_free=True, swizzle_xor=swizzle_xor)
+    if use_xor:
+        tok15 = tok_c & i32(15)
+        row_bf16 = tok_c * i32(dst_rv * 8)
+        row_i32 = tok_c * i32(dst_rv * 4)
+        c_stride = 10 if cur_c == 3 else 9
+        vec0 = (i32(c_idx * c_stride) + quad) ^ tok15
+        vec1 = (i32(c_idx * c_stride + 4) + quad) ^ tok15
+        vecs = i32(c_idx * c_stride + 8) ^ tok15
+        h0 = page_x.vread(row_bf16 + (vec0 << i32(3)), 8).bitcast(fx.Int32)
+        h1 = page_x.vread(row_bf16 + (vec1 << i32(3)), 8).bitcast(fx.Int32)
+        x_words = fx.Vector.from_elements(
+            [h0[0], h0[1], h0[2], h0[3], h1[0], h1[1], h1[2], h1[3]], fx.Int32
+        )
+        x_scale = px_i32[row_i32 + (vecs << i32(2)) + quad]
+        return x_words, x_scale
+    bf16_base = tok_c * i32(dst_rv * 8) + i32(c_idx * tiled.MX_ROW)
+    h0 = page_x.vread(bf16_base + quad * i32(8), 8).bitcast(fx.Int32)
+    h1 = page_x.vread(bf16_base + quad * i32(8) + i32(32), 8).bitcast(fx.Int32)
+    x_words = fx.Vector.from_elements(
+        [h0[0], h0[1], h0[2], h0[3], h1[0], h1[1], h1[2], h1[3]], fx.Int32
+    )
+    x_scale = px_i32[
+        tok_c * i32(dst_rv * 4) + i32(c_idx * (tiled.MX_ROW // 2) + 32) + quad
+    ]
+    return x_words, x_scale
+
+
+def _run_a8w8_mt1_dblbuf_pipe(
+    page0,
+    page1,
+    weights: Mxfp8BurstReader,
+    cur,
+    k_start_pair,
+    per: int,
+    slice_c: int,
+    depth: int,
+    src_base,
+    src_row_fn,
+    src_rb: int,
+    tid,
+    live_rows,
+    tok_clamped_list,
+    quad,
+    *,
+    max_rows: int = WIDE_EXPERT_TOKENS,
+    swizzle_xor: bool = False,
+    pending=None,
+    pre_scales=None,
+):
+    """Double-buffered K-superchunk pipeline for single-tile A8W8 with conflict-free LDS staging."""
+    k_start = k_start_pair * i32(2)
+    n_slices = -(-per // slice_c)
+    scale_cache: dict[int, fx.Int32] = {} if pre_scales is None else dict(pre_scales)
+    shifted_cache: dict[int, fx.Int32] = {}
+    tile_shift = cur[4]
+    t_tiles = len(tok_clamped_list)
+
+    def _issue(c: int):
+        w_data = weights.load_data(cur, k_start + i32(c))
+        if c % 2 == 0:
+            p = c // 2
+            scale_cache[p] = weights.load_scale_pair(cur, k_start_pair + i32(p))
+        return w_data
+
+    cur_c0 = min(slice_c, per)
+    _gather_x8_slice_lds(
+        src_base,
+        src_row_fn,
+        src_rb,
+        k_start,
+        cur_c0,
+        page0,
+        tid,
+        live_rows,
+        conflict_free=True,
+        swizzle_xor=swizzle_xor,
+        max_rows=max_rows,
+    )
+    fx.rocdl.asyncmark()
+    fx.rocdl.sched_barrier(0)
+    if pending is not None:
+        w_ring = list(pending)
+    else:
+        w_ring = [_issue(k) for k in range(min(depth - 1, per))]
+    fx.rocdl.sched_barrier(0)
+    fx.rocdl.wait_asyncmark(0)
+    fx.barrier()
+
+    acc0 = [tiled.zeros4() for _ in range(t_tiles)]
+    for s in range(n_slices):
+        k0 = s * slice_c
+        cur_c = min(slice_c, per - k0)
+        dst_rv = _x8_stage_vecs(cur_c, conflict_free=True, swizzle_xor=swizzle_xor)
+        cur_page = page0 if s % 2 == 0 else page1
+        nxt_page = page1 if s % 2 == 0 else page0
+        px_i32_ptr = fx.recast_iter(
+            fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Shared, 16),
+            cur_page.ptr,
+        )
+        px_i32 = fx.make_view(
+            px_i32_ptr, fx.make_layout((max_rows * dst_rv * 4,), (1,))
+        )
+        if s + 1 < n_slices:
+            nxt_k0 = (s + 1) * slice_c
+            nxt_c = min(slice_c, per - nxt_k0)
+            _gather_x8_slice_lds(
+                src_base,
+                src_row_fn,
+                src_rb,
+                k_start + i32(nxt_k0),
+                nxt_c,
+                nxt_page,
+                tid,
+                live_rows,
+                conflict_free=True,
+                swizzle_xor=swizzle_xor,
+                max_rows=max_rows,
+            )
+            fx.rocdl.asyncmark()
+        for c in range(cur_c):
+            k_glob = k0 + c
+            if k_glob + (depth - 1) < per:
+                w_ring.append(_issue(k_glob + (depth - 1)))
+                fx.rocdl.sched_barrier(0)
+            w_data = w_ring.pop(0)
+            p = k_glob // 2
+            if p not in shifted_cache:
+                shifted_cache[p] = scale_cache[p].shrui(tile_shift)
+            sa = shifted_cache[p]
+            op_a = 2 * (k_glob % 2)
+            x_w, x_s = _read_mx_b_cf(
+                tok_clamped_list[0],
+                c,
+                cur_c,
+                cur_page,
+                px_i32,
+                quad,
+                swizzle_xor=swizzle_xor,
+            )
+            for t in range(t_tiles):
+                ahead = (
+                    _read_mx_b_cf(
+                        tok_clamped_list[t + 1],
+                        c,
+                        cur_c,
+                        cur_page,
+                        px_i32,
+                        quad,
+                        swizzle_xor=swizzle_xor,
+                    )
+                    if t + 1 < t_tiles
+                    else None
+                )
+                acc0[t] = mfma_a8w8(w_data, x_w, acc0[t], sa, x_s, opsel_a=op_a)
+                if ahead is not None:
+                    x_w, x_s = ahead
+        if s + 1 < n_slices:
+            fx.rocdl.wait_asyncmark(0)
+            fx.barrier()
+    return acc0
+
+
+@flyc.jit
+def _up_unit_mx_32_fp8_wide(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    weights: Mxfp8BurstReader,
+    matrix,
+    start,
+    n,
+    group32,
+    tok_base: int,
+):
+    """Conflict-free 32-row branch-split MXFP8 ``moe_up`` for ``rows > 32``."""
+    H = rt.ink_hidden
+    I = rt.ink_inter
+    gate_cap = rt.ink_gate_cap
+    up_cap = rt.ink_up_cap
+    chunks = H // tiled.CHUNK
+    slice_c = min(WIDE_SLICE_CHUNKS, chunks)
+    swz = FP8_WIDE_SWIZZLE_XOR
+    buf_bf16 = (
+        gather_bytes_rows(
+            _x8_stage_vecs(slice_c, conflict_free=True, swizzle_xor=swz) * 16,
+            WIDE_EXPERT_TOKENS,
+        )
+        // 2
+    )
+    page0 = pages.moe_xs
+    page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
+
+    tid = ctx.tid
+    wave, lane = tid // i32(LANES), tid % i32(LANES)
+    quad, j = lane // i32(tiled.TILE), lane % i32(tiled.TILE)
+    is_up = wave >= i32(2)
+    w_in_branch = wave & i32(1)
+    first = group32 * i32(32) + w_in_branch * i32(tiled.TILE)
+    row = first + j + is_up.select(i32(I), i32(0))
+    n_live = fx.min(fx.max(_rfl_i32(n), i32(1)), i32(WIDE_EXPERT_TOKENS))
+
+    act_i32_ptr = fx.recast_iter(
+        fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Shared, 16),
+        pages.moe_act_lds.ptr,
+    )
+    act_i32 = fx.make_view(
+        act_i32_ptr, fx.make_layout((WIDE_EXPERT_TOKENS * tiled.ROWS,), (1,))
+    )
+    if tid < n_live:
+        act_i32[tid] = bufs.moe_route.load(i32(tok_base) + start + tid)
+    fx.barrier()
+
+    cur = weights.cursor(matrix, row, quad)
+    source_row = lambda tok: act_i32[fx.min(tok, n_live - i32(1))]
+    tok_clamped_list = [
+        fx.min(j, n_live - i32(1)),
+        fx.min(i32(tiled.TILE) + j, n_live - i32(1)),
+    ]
+    out_vs = _run_a8w8_mt1_dblbuf_pipe(
+        page0,
+        page1,
+        weights,
+        cur,
+        i32(0),
+        chunks,
+        slice_c,
+        UP_DEPTH,
+        bufs.moe_x8.address(i32(0)),
+        source_row,
+        x8_row_bytes(H),
+        tid,
+        n_live,
+        tok_clamped_list,
+        quad,
+        max_rows=WIDE_EXPERT_TOKENS,
+        swizzle_xor=swz,
+    )
+
+    act_2d = fx.make_view(
+        pages.moe_act_lds.ptr, fx.make_layout((WIDE_EXPERT_TOKENS, 32), (32, 1))
+    )
+    col32 = w_in_branch * i32(tiled.TILE) + quad * i32(4)
+    for t in fx.range_constexpr(2):
+        j_tok = i32(t * tiled.TILE) + j
+        if is_up & (j_tok < n_live):
+            col_swz = col32 ^ ((j_tok & i32(3)) << i32(3))
+            for e in fx.range_constexpr(4):
+                act_2d[j_tok, col_swz + i32(e)] = out_vs[t][e]
+    fx.barrier()
+    for t in fx.range_constexpr(2):
+        j_tok = i32(t * tiled.TILE) + j
+        if (~is_up) & (j_tok < n_live):
+            col_swz = col32 ^ ((j_tok & i32(3)) << i32(3))
+            for e in fx.range_constexpr(4):
+                up_e = act_2d[j_tok, col_swz + i32(e)]
+                act_2d[j_tok, col_swz + i32(e)] = _situ(
+                    out_vs[t][e], up_e, gate_cap, up_cap
+                )
+    fx.barrier()
+    _quantize_act_lds_group(
+        tid,
+        pages,
+        bufs,
+        start,
+        n_live,
+        group32,
+        I,
+        32,
+        direct_act8=True,
+        max_tokens=WIDE_EXPERT_TOKENS,
+        swizzle_act_lds=True,
+    )
+    fx.barrier()
+
+
+def _preissue_slice_w2_fp8(
+    weights: Mxfp8BurstReader, cur_w, k_start_pair, pre_depth: int, enabled: bool
+):
+    if not enabled:
+        return None, None
+    k_start = k_start_pair * i32(2)
+    pre_scales: dict[int, fx.Int32] = {}
+    pending = []
+    for c_pre in range(pre_depth):
+        pending.append(weights.load_data(cur_w, k_start + i32(c_pre)))
+        if c_pre % 2 == 0:
+            pre_scales[c_pre // 2] = weights.load_scale_pair(
+                cur_w, k_start_pair + i32(c_pre // 2)
+            )
+    return pending, pre_scales
+
+
+@flyc.jit
+def _down_item_a8w8_mt1_wide(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    page0,
+    page1,
+    weights: Mxfp8BurstReader,
+    matrix,
+    row,
+    start,
+    n,
+    hidden: int,
+    inter: int,
+    group,
+    tok_base: int,
+    wt_base: int,
+    k_split=None,
+    per: int = 0,
+    m0=None,
+    down_depth: int = DOWN_DEPTH,
+    item_idx=None,
+    tag=None,
+    use_iod_ready: bool = False,
+    prefetch_w2: bool = True,
+):
+    """Conflict-free 64-row A8W8 down item (or K-slice) for ``rows > 32`` with ``n <= 16`` M=16 fast path."""
+    tid = ctx.tid
+    wave, lane = tid // i32(LANES), tid % i32(LANES)
+    quad, j = lane // i32(tiled.TILE), lane % i32(tiled.TILE)
+    chunks_total = -(-inter // tiled.CHUNK) if k_split is None else per
+    k_start_pair = i32(0) if k_split is None else k_split * i32(per // 2)
+    slice_c = min(WIDE_SLICE_CHUNKS, chunks_total)
+    max_r = WIDE_EXPERT_TOKENS if m0 is None else EXPERT_TOKENS
+    n_live = fx.min(fx.max(_rfl_i32(n), i32(1)), i32(max_r))
+    src_act = lambda tok: start + fx.min(tok, n_live - i32(1))
+
+    cur_w = weights.cursor(matrix, row, quad)
+    pending, pre_scales = _preissue_slice_w2_fp8(
+        weights,
+        cur_w,
+        k_start_pair,
+        min(down_depth - 1, chunks_total),
+        (item_idx is not None) and prefetch_w2,
+    )
+    if fx.const_expr((item_idx is not None) and prefetch_w2):
+        fx.rocdl.sched_barrier(0)
+    if fx.const_expr(item_idx is not None):
+        _wait_exp_ready(ctx, rt, pages, bufs, item_idx, tag, use_iod_ready)
+
+    if fx.const_expr(m0 is not None):
+        tok_fb = bufs.moe_route.load(i32(tok_base) + start + fx.min(j, n_live - i32(1)))
+        wt_fb = bufs.moe_route.load(
+            i32(wt_base) + start + fx.min(j, n_live - i32(1))
+        ).bitcast(fx.Float32)
+        out_fb = _run_a8w8_mt1_dblbuf_pipe(
+            page0,
+            page1,
+            weights,
+            cur_w,
+            k_start_pair,
+            chunks_total,
+            slice_c,
+            down_depth,
+            bufs.moe_act8.address(i32(0)),
+            src_act,
+            x8_row_bytes(inter),
+            tid,
+            n_live,
+            [fx.min(j, n_live - i32(1))],
+            quad,
+            max_rows=EXPERT_TOKENS,
+            swizzle_xor=FP8_WIDE_SWIZZLE_XOR,
+            pending=pending,
+            pre_scales=pre_scales,
+        )
+        if j < n_live:
+            col_base = (
+                (tok_fb - m0) * i32(tiled.ROWS) + wave * i32(tiled.TILE) + quad * i32(4)
+            )
+            for e in fx.range_constexpr(4):
+                pages.moe_down_acc[col_base + i32(e)] = (
+                    pages.moe_down_acc[col_base + i32(e)] + wt_fb * out_fb[0][e]
+                )
+        fx.barrier()
+    else:
+        col0 = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + quad * i32(4)
+        is_m16 = _rfl_i32((n_live <= i32(tiled.TILE)).select(i32(1), i32(0)))
+        if is_m16 != i32(0):
+            tok0_16 = bufs.moe_route.load(
+                i32(tok_base) + start + fx.min(j, n_live - i32(1))
+            )
+            wt0_16 = bufs.moe_route.load(
+                i32(wt_base) + start + fx.min(j, n_live - i32(1))
+            ).bitcast(fx.Float32)
+            out_16 = _run_a8w8_mt1_dblbuf_pipe(
+                page0,
+                page1,
+                weights,
+                cur_w,
+                k_start_pair,
+                chunks_total,
+                slice_c,
+                down_depth,
+                bufs.moe_act8.address(i32(0)),
+                src_act,
+                x8_row_bytes(inter),
+                tid,
+                n_live,
+                [fx.min(j, n_live - i32(1))],
+                quad,
+                max_rows=tiled.TILE,
+                swizzle_xor=FP8_WIDE_SWIZZLE_XOR,
+                pending=pending,
+                pre_scales=pre_scales,
+            )
+            base_off_16 = tok0_16 * i32(hidden) + col0
+            out_e_16 = [wt0_16 * out_16[0][e] for e in range(4)]
+            if j < n_live:
+                for e in fx.range_constexpr(4):
+                    bufs.moe_down_part.atomic_add(base_off_16 + i32(e), out_e_16[e])
+        else:
+            toks_32 = []
+            wts_32 = []
+            for t in fx.range_constexpr(2):
+                j_tok = i32(t * tiled.TILE) + j
+                safe_j = (j_tok < n_live).select(j_tok, i32(0))
+                toks_32.append(bufs.moe_route.load(i32(tok_base) + start + safe_j))
+                wts_32.append(
+                    bufs.moe_route.load(i32(wt_base) + start + safe_j).bitcast(
+                        fx.Float32
+                    )
+                )
+            out_32 = _run_a8w8_mt1_dblbuf_pipe(
+                page0,
+                page1,
+                weights,
+                cur_w,
+                k_start_pair,
+                chunks_total,
+                slice_c,
+                down_depth,
+                bufs.moe_act8.address(i32(0)),
+                src_act,
+                x8_row_bytes(inter),
+                tid,
+                n_live,
+                [
+                    fx.min(j, n_live - i32(1)),
+                    fx.min(i32(tiled.TILE) + j, n_live - i32(1)),
+                ],
+                quad,
+                max_rows=WIDE_EXPERT_TOKENS,
+                swizzle_xor=FP8_WIDE_SWIZZLE_XOR,
+                pending=pending,
+                pre_scales=pre_scales,
+            )
+            for t in fx.range_constexpr(2):
+                j_tok = i32(t * tiled.TILE) + j
+                base_off_32 = toks_32[t] * i32(hidden) + col0
+                out_e_32 = [wts_32[t] * out_32[t][e] for e in range(4)]
+                if j_tok < n_live:
+                    for e in fx.range_constexpr(4):
+                        bufs.moe_down_part.atomic_add(base_off_32 + i32(e), out_e_32[e])
+
+
+def _step_a8w8_mt2_chunk(
+    c: int,
+    k_glob: int,
+    loaded,
+    acc_pair,
+    get_scales_fn,
+    tok_clamped_list,
+    cur_c: int,
+    page_x,
+    px_i32,
+    quad,
+    *,
+    swizzle_xor: bool = False,
+):
+    w0, w1 = loaded
+    sa0, op0, sa1, op1 = get_scales_fn(k_glob)
+    t_tiles = len(tok_clamped_list)
+    x_w, x_s = _read_mx_b_cf(
+        tok_clamped_list[0], c, cur_c, page_x, px_i32, quad, swizzle_xor=swizzle_xor
+    )
+    out0 = list(acc_pair[0])
+    out1 = list(acc_pair[1])
+    for t in range(t_tiles):
+        ahead = (
+            _read_mx_b_cf(
+                tok_clamped_list[t + 1],
+                c,
+                cur_c,
+                page_x,
+                px_i32,
+                quad,
+                swizzle_xor=swizzle_xor,
+            )
+            if t + 1 < t_tiles
+            else None
+        )
+        out0[t] = mfma_a8w8(w0, x_w, out0[t], sa0, x_s, opsel_a=op0)
+        out1[t] = mfma_a8w8(w1, x_w, out1[t], sa1, x_s, opsel_a=op1)
+        if ahead is not None:
+            x_w, x_s = ahead
+    return [out0, out1]
+
+
+def _run_a8w8_mt2_dblbuf_pipe(
+    page0,
+    page1,
+    issue_fn,
+    get_scales_fn,
+    chunks_total: int,
+    slice_c: int,
+    depth: int,
+    src_base,
+    src_row_fn,
+    src_rb: int,
+    tid,
+    live_rows,
+    tok_clamped_list,
+    quad,
+    *,
+    max_rows: int = WIDE_EXPERT_TOKENS,
+    swizzle_xor: bool = False,
+    pending=None,
+):
+    """Double-buffered K-superchunk pipeline for dual-tile (``mtiles=2``) A8W8 with conflict-free LDS."""
+    n_slices = -(-chunks_total // slice_c)
+    cur_c0 = min(slice_c, chunks_total)
+    _gather_x8_slice_lds(
+        src_base,
+        src_row_fn,
+        src_rb,
+        i32(0),
+        cur_c0,
+        page0,
+        tid,
+        live_rows,
+        conflict_free=True,
+        swizzle_xor=swizzle_xor,
+        max_rows=max_rows,
+    )
+    fx.rocdl.asyncmark()
+    fx.rocdl.sched_barrier(0)
+    if pending is not None:
+        w_ring = list(pending)
+    else:
+        w_ring = [issue_fn(k) for k in range(min(depth - 1, chunks_total))]
+    fx.rocdl.sched_barrier(0)
+    fx.rocdl.wait_asyncmark(0)
+    fx.barrier()
+
+    t_tiles = len(tok_clamped_list)
+    acc = [
+        [tiled.zeros4() for _ in range(t_tiles)],
+        [tiled.zeros4() for _ in range(t_tiles)],
+    ]
+    for s in range(n_slices):
+        k0 = s * slice_c
+        cur_c = min(slice_c, chunks_total - k0)
+        dst_rv = _x8_stage_vecs(cur_c, conflict_free=True, swizzle_xor=swizzle_xor)
+        cur_page = page0 if s % 2 == 0 else page1
+        nxt_page = page1 if s % 2 == 0 else page0
+        px_i32_ptr = fx.recast_iter(
+            fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Shared, 16),
+            cur_page.ptr,
+        )
+        px_i32 = fx.make_view(
+            px_i32_ptr, fx.make_layout((max_rows * dst_rv * 4,), (1,))
+        )
+        if s + 1 < n_slices:
+            nxt_k0 = (s + 1) * slice_c
+            nxt_c = min(slice_c, chunks_total - nxt_k0)
+            _gather_x8_slice_lds(
+                src_base,
+                src_row_fn,
+                src_rb,
+                i32(nxt_k0),
+                nxt_c,
+                nxt_page,
+                tid,
+                live_rows,
+                conflict_free=True,
+                swizzle_xor=swizzle_xor,
+                max_rows=max_rows,
+            )
+            fx.rocdl.asyncmark()
+        for c in range(cur_c):
+            k_glob = k0 + c
+            if k_glob + (depth - 1) < chunks_total:
+                w_ring.append(issue_fn(k_glob + (depth - 1)))
+                fx.rocdl.sched_barrier(0)
+            acc = _step_a8w8_mt2_chunk(
+                c,
+                k_glob,
+                w_ring.pop(0),
+                acc,
+                get_scales_fn,
+                tok_clamped_list,
+                cur_c,
+                cur_page,
+                px_i32,
+                quad,
+                swizzle_xor=swizzle_xor,
+            )
+        if s + 1 < n_slices:
+            fx.rocdl.wait_asyncmark(0)
+            fx.barrier()
+    return acc[0], acc[1]
+
+
+@flyc.jit
+def _up_unit_mt2_fp8_wide(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    weights: Mxfp8BurstReader,
+    matrix,
+    start,
+    n,
+    group64,
+    up_depth: int,
+    tok_base: int,
+    item_idx=None,
+    row_groups64: int = 0,
+    tag=None,
+    use_iod_ready: bool = False,
+):
+    """64-row (``mtiles=2``) fused ``gate+up`` A8W8 unit for ``rows > 32`` with ``n <= 16`` M=16 fast path."""
+    H = rt.ink_hidden
+    I = rt.ink_inter
+    gate_cap = rt.ink_gate_cap
+    up_cap = rt.ink_up_cap
+    chunks = H // tiled.CHUNK
+    slice_c = min(WIDE_SLICE_CHUNKS, chunks)
+    swz = FP8_WIDE_SWIZZLE_XOR
+    buf_bf16 = (
+        gather_bytes_rows(
+            _x8_stage_vecs(slice_c, conflict_free=True, swizzle_xor=swz) * 16,
+            WIDE_EXPERT_TOKENS,
+        )
+        // 2
+    )
+    page0 = pages.moe_xs
+    page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
+
+    tid = ctx.tid
+    wave, lane = tid // i32(LANES), tid % i32(LANES)
+    quad, j = lane // i32(tiled.TILE), lane % i32(tiled.TILE)
+    first = group64 * i32(tiled.ROWS) + wave * i32(tiled.TILE)
+    gate_row = first + j
+    up_row = gate_row + i32(I)
+
+    n_live = fx.min(fx.max(_rfl_i32(n), i32(1)), i32(WIDE_EXPERT_TOKENS))
+    act_i32_ptr = fx.recast_iter(
+        fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Shared, 16),
+        pages.moe_act_lds.ptr,
+    )
+    act_i32 = fx.make_view(
+        act_i32_ptr, fx.make_layout((WIDE_EXPERT_TOKENS * tiled.ROWS,), (1,))
+    )
+    if tid < n_live:
+        act_i32[tid] = bufs.moe_route.load(i32(tok_base) + start + tid)
+    fx.barrier()
+
+    source_row = lambda tok: act_i32[fx.min(tok, n_live - i32(1))]
+    col64 = wave * i32(tiled.TILE) + quad * i32(4)
+    is_m16 = _rfl_i32((n_live <= i32(tiled.TILE)).select(i32(1), i32(0)))
+    if is_m16 != i32(0):
+        cur_g_16 = weights.cursor(matrix, gate_row, quad)
+        cur_u_16 = weights.cursor(matrix, up_row, quad)
+        issue_16, scales_16 = weights.make_dual_state(
+            cur_g_16, cur_u_16, chunks, shared_scale=(weights.half != 0)
+        )
+        gate_vs_16, up_vs_16 = _run_a8w8_mt2_dblbuf_pipe(
+            page0,
+            page1,
+            issue_16,
+            scales_16,
+            chunks,
+            slice_c,
+            up_depth,
+            bufs.moe_x8.address(i32(0)),
+            source_row,
+            x8_row_bytes(H),
+            tid,
+            n_live,
+            [fx.min(j, n_live - i32(1))],
+            quad,
+            max_rows=tiled.TILE,
+            swizzle_xor=swz,
+        )
+        act_2d_16 = fx.make_view(
+            pages.moe_act_lds.ptr,
+            fx.make_layout((tiled.TILE, tiled.ROWS), (tiled.ROWS, 1)),
+        )
+        if j < n_live:
+            col_swz_16 = col64 ^ (((j & i32(3)) << i32(4)) | ((j & i32(4)) << i32(1)))
+            vals_16 = _situ_batch(
+                [gate_vs_16[0][e] for e in range(4)],
+                [up_vs_16[0][e] for e in range(4)],
+                gate_cap,
+                up_cap,
+            )
+            for e in fx.range_constexpr(4):
+                act_2d_16[j, col_swz_16 + i32(e)] = vals_16[e]
+        fx.barrier()
+        _quantize_act_lds_group(
+            tid,
+            pages,
+            bufs,
+            start,
+            n_live,
+            group64,
+            I,
+            tiled.ROWS,
+            direct_act8=True,
+            max_tokens=tiled.TILE,
+            swizzle_act_lds=True,
+        )
+    else:
+        cur_g_32 = weights.cursor(matrix, gate_row, quad)
+        cur_u_32 = weights.cursor(matrix, up_row, quad)
+        issue_32, scales_32 = weights.make_dual_state(
+            cur_g_32, cur_u_32, chunks, shared_scale=(weights.half != 0)
+        )
+        gate_vs_32, up_vs_32 = _run_a8w8_mt2_dblbuf_pipe(
+            page0,
+            page1,
+            issue_32,
+            scales_32,
+            chunks,
+            slice_c,
+            up_depth,
+            bufs.moe_x8.address(i32(0)),
+            source_row,
+            x8_row_bytes(H),
+            tid,
+            n_live,
+            [fx.min(j, n_live - i32(1)), fx.min(i32(tiled.TILE) + j, n_live - i32(1))],
+            quad,
+            max_rows=WIDE_EXPERT_TOKENS,
+            swizzle_xor=swz,
+        )
+        act_2d_32 = fx.make_view(
+            pages.moe_act_lds.ptr,
+            fx.make_layout((WIDE_EXPERT_TOKENS, tiled.ROWS), (tiled.ROWS, 1)),
+        )
+        for t in fx.range_constexpr(2):
+            j_tok = i32(t * tiled.TILE) + j
+            if j_tok < n_live:
+                col_swz_32 = col64 ^ (
+                    ((j_tok & i32(3)) << i32(4)) | ((j_tok & i32(4)) << i32(1))
+                )
+                vals_32 = _situ_batch(
+                    [gate_vs_32[t][e] for e in range(4)],
+                    [up_vs_32[t][e] for e in range(4)],
+                    gate_cap,
+                    up_cap,
+                )
+                for e in fx.range_constexpr(4):
+                    act_2d_32[j_tok, col_swz_32 + i32(e)] = vals_32[e]
+        fx.barrier()
+        _quantize_act_lds_group(
+            tid,
+            pages,
+            bufs,
+            start,
+            n_live,
+            group64,
+            I,
+            tiled.ROWS,
+            direct_act8=True,
+            max_tokens=WIDE_EXPERT_TOKENS,
+            swizzle_act_lds=True,
+        )
+
+    if fx.const_expr(item_idx is not None):
+        _signal_exp_done(ctx, rt, bufs, item_idx, row_groups64, tag, use_iod_ready)
+    else:
+        fx.barrier()
+
+
+@flyc.jit
+def _down_item_mt2_fp8_wide(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    page0,
+    page1,
+    weights: Mxfp8BurstReader,
+    matrix,
+    row0,
+    row1,
+    start,
+    n,
+    group128,
+    hidden: int,
+    inter: int,
+    down_depth: int,
+    tok_base: int,
+    wt_base: int,
+    item_idx=None,
+    tag=None,
+    use_iod_ready: bool = False,
+    prefetch_w2: bool = True,
+    m0=None,
+):
+    """128-row (``mtiles=2``) A8W8 down projection for ``rows > 32`` with ``n <= 16`` M=16 fast path."""
+    tid = ctx.tid
+    wave, lane = tid // i32(LANES), tid % i32(LANES)
+    quad, j = lane // i32(tiled.TILE), lane % i32(tiled.TILE)
+    chunks_i = -(-inter // tiled.CHUNK)
+    slice_c = min(WIDE_SLICE_CHUNKS, chunks_i)
+    max_r = WIDE_EXPERT_TOKENS if m0 is None else EXPERT_TOKENS
+    n_live = fx.min(fx.max(_rfl_i32(n), i32(1)), i32(max_r))
+    swz = FP8_WIDE_SWIZZLE_XOR
+    src_act = lambda tok: start + fx.min(tok, n_live - i32(1))
+
+    cur0 = weights.cursor(matrix, row0, quad)
+    cur1 = weights.cursor(matrix, row1, quad)
+    if fx.const_expr((item_idx is not None) and prefetch_w2):
+        issue_fn, get_scales_fn = weights.make_dual_state(
+            cur0, cur1, chunks_i, shared_scale=True
+        )
+        pending = [issue_fn(k) for k in range(min(down_depth - 1, chunks_i))]
+        fx.rocdl.sched_barrier(0)
+    else:
+        issue_fn, get_scales_fn, pending = None, None, None
+    if fx.const_expr(item_idx is not None):
+        _wait_exp_ready(ctx, rt, pages, bufs, item_idx, tag, use_iod_ready)
+
+    if fx.const_expr(m0 is not None):
+        tok_fb = bufs.moe_route.load(i32(tok_base) + start + fx.min(j, n_live - i32(1)))
+        wt_fb = bufs.moe_route.load(
+            i32(wt_base) + start + fx.min(j, n_live - i32(1))
+        ).bitcast(fx.Float32)
+        if fx.const_expr(issue_fn is None):
+            issue_fb, scales_fb = weights.make_dual_state(
+                cur0, cur1, chunks_i, shared_scale=True
+            )
+        else:
+            issue_fb, scales_fb = issue_fn, get_scales_fn
+        acc0_fb, acc1_fb = _run_a8w8_mt2_dblbuf_pipe(
+            page0,
+            page1,
+            issue_fb,
+            scales_fb,
+            chunks_i,
+            slice_c,
+            down_depth,
+            bufs.moe_act8.address(i32(0)),
+            src_act,
+            x8_row_bytes(inter),
+            tid,
+            n_live,
+            [fx.min(j, n_live - i32(1))],
+            quad,
+            max_rows=EXPERT_TOKENS,
+            swizzle_xor=swz,
+            pending=pending,
+        )
+        if j < n_live:
+            col_base0 = (
+                (tok_fb - m0) * i32(DOWN_ROWS_128) + wave * i32(32) + quad * i32(4)
+            )
+            for e in fx.range_constexpr(4):
+                pages.moe_down_acc[col_base0 + i32(e)] = (
+                    pages.moe_down_acc[col_base0 + i32(e)] + wt_fb * acc0_fb[0][e]
+                )
+                pages.moe_down_acc[col_base0 + i32(16 + e)] = (
+                    pages.moe_down_acc[col_base0 + i32(16 + e)] + wt_fb * acc1_fb[0][e]
+                )
+        fx.barrier()
+    else:
+        use_single_vstore = rt.ink_local_experts <= 64
+        col0 = group128 * i32(DOWN_ROWS_128) + wave * i32(32) + quad * i32(4)
+        is_m16 = _rfl_i32((n_live <= i32(tiled.TILE)).select(i32(1), i32(0)))
+        if is_m16 != i32(0):
+            tok0_16 = bufs.moe_route.load(
+                i32(tok_base) + start + fx.min(j, n_live - i32(1))
+            )
+            wt0_16 = bufs.moe_route.load(
+                i32(wt_base) + start + fx.min(j, n_live - i32(1))
+            ).bitcast(fx.Float32)
+            cnt0_16 = (
+                bufs.moe_route.load(tok0_16)
+                if fx.const_expr(use_single_vstore)
+                else None
+            )
+            if fx.const_expr(issue_fn is None):
+                issue_16, scales_16 = weights.make_dual_state(
+                    cur0, cur1, chunks_i, shared_scale=True
+                )
+            else:
+                issue_16, scales_16 = issue_fn, get_scales_fn
+            acc0_16, acc1_16 = _run_a8w8_mt2_dblbuf_pipe(
+                page0,
+                page1,
+                issue_16,
+                scales_16,
+                chunks_i,
+                slice_c,
+                down_depth,
+                bufs.moe_act8.address(i32(0)),
+                src_act,
+                x8_row_bytes(inter),
+                tid,
+                n_live,
+                [fx.min(j, n_live - i32(1))],
+                quad,
+                max_rows=tiled.TILE,
+                swizzle_xor=swz,
+                pending=pending,
+            )
+            _scatter_down_tile(
+                bufs,
+                tok0_16,
+                wt0_16,
+                acc0_16[0],
+                acc1_16[0],
+                col0,
+                hidden,
+                j < n_live,
+                cnt=cnt0_16,
+                single_vstore=use_single_vstore,
+            )
+        else:
+            toks_32 = []
+            wts_32 = []
+            cnts_32 = []
+            for t in fx.range_constexpr(2):
+                j_tok = i32(t * tiled.TILE) + j
+                safe_j = (j_tok < n_live).select(j_tok, i32(0))
+                tok_v = bufs.moe_route.load(i32(tok_base) + start + safe_j)
+                toks_32.append(tok_v)
+                wts_32.append(
+                    bufs.moe_route.load(i32(wt_base) + start + safe_j).bitcast(
+                        fx.Float32
+                    )
+                )
+                if fx.const_expr(use_single_vstore):
+                    cnts_32.append(bufs.moe_route.load(tok_v))
+            if fx.const_expr(issue_fn is None):
+                issue_32, scales_32 = weights.make_dual_state(
+                    cur0, cur1, chunks_i, shared_scale=True
+                )
+            else:
+                issue_32, scales_32 = issue_fn, get_scales_fn
+            acc0_32, acc1_32 = _run_a8w8_mt2_dblbuf_pipe(
+                page0,
+                page1,
+                issue_32,
+                scales_32,
+                chunks_i,
+                slice_c,
+                down_depth,
+                bufs.moe_act8.address(i32(0)),
+                src_act,
+                x8_row_bytes(inter),
+                tid,
+                n_live,
+                [
+                    fx.min(j, n_live - i32(1)),
+                    fx.min(i32(tiled.TILE) + j, n_live - i32(1)),
+                ],
+                quad,
+                max_rows=WIDE_EXPERT_TOKENS,
+                swizzle_xor=swz,
+                pending=pending,
+            )
+            for t in fx.range_constexpr(2):
+                j_tok = i32(t * tiled.TILE) + j
+                _scatter_down_tile(
+                    bufs,
+                    toks_32[t],
+                    wts_32[t],
+                    acc0_32[t],
+                    acc1_32[t],
+                    col0,
+                    hidden,
+                    j_tok < n_live,
+                    cnt=cnts_32[t] if fx.const_expr(use_single_vstore) else None,
+                    single_vstore=use_single_vstore,
+                )
+
+
+@flyc.jit
+def _call_up_unit_mt2_fp8_wide(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    cold_weights: Mxfp8BurstReader,
+    hot_weights: Mxfp8BurstReader,
+    e_loc,
+    start,
+    n,
+    group64,
+    up_depth: int,
+    tok_base: int,
+    is_hot,
+    item_idx=None,
+    row_groups64: int = 0,
+    tag=None,
+    use_iod_ready: bool = False,
+):
+    if is_hot != i32(0):
+        _up_unit_mt2_fp8_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            hot_weights,
+            hot_weights.matrix(e_loc),
+            start,
+            n,
+            group64,
+            up_depth,
+            tok_base,
+            item_idx=item_idx,
+            row_groups64=row_groups64,
+            tag=tag,
+            use_iod_ready=use_iod_ready,
+        )
+    else:
+        _up_unit_mt2_fp8_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            cold_weights,
+            cold_weights.matrix(e_loc),
+            start,
+            n,
+            group64,
+            up_depth,
+            tok_base,
+            item_idx=item_idx,
+            row_groups64=row_groups64,
+            tag=tag,
+            use_iod_ready=use_iod_ready,
+        )
+
+
+@flyc.jit
+def _call_down_item_mt2_fp8_wide(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    page0,
+    page1,
+    cold_weights: Mxfp8BurstReader,
+    hot_weights: Mxfp8BurstReader,
+    e_loc,
+    row0,
+    row1,
+    start,
+    n,
+    group128,
+    hidden: int,
+    inter: int,
+    down_depth: int,
+    tok_base: int,
+    wt_base: int,
+    is_hot,
+    item_idx=None,
+    tag=None,
+    use_iod_ready: bool = False,
+    prefetch_w2: bool = True,
+    m0=None,
+):
+    if is_hot != i32(0):
+        _down_item_mt2_fp8_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            page0,
+            page1,
+            hot_weights,
+            hot_weights.matrix(e_loc),
+            row0,
+            row1,
+            start,
+            n,
+            group128,
+            hidden,
+            inter,
+            down_depth,
+            tok_base,
+            wt_base,
+            item_idx=item_idx,
+            tag=tag,
+            use_iod_ready=use_iod_ready,
+            prefetch_w2=prefetch_w2,
+            m0=m0,
+        )
+    else:
+        _down_item_mt2_fp8_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            page0,
+            page1,
+            cold_weights,
+            cold_weights.matrix(e_loc),
+            row0,
+            row1,
+            start,
+            n,
+            group128,
+            hidden,
+            inter,
+            down_depth,
+            tok_base,
+            wt_base,
+            item_idx=item_idx,
+            tag=tag,
+            use_iod_ready=use_iod_ready,
+            prefetch_w2=prefetch_w2,
+            m0=m0,
+        )
+
+
+@flyc.jit
+def _call_down_item_a8w8_mt1_wide(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    page0,
+    page1,
+    cold_weights: Mxfp8BurstReader,
+    hot_weights: Mxfp8BurstReader,
+    e_loc,
+    row,
+    start,
+    n,
+    hidden: int,
+    inter: int,
+    group,
+    tok_base: int,
+    wt_base: int,
+    is_hot,
+    k_split=None,
+    per: int = 0,
+    down_depth: int = MT2_FP8_DOWN_DEPTH,
+    item_idx=None,
+    tag=None,
+    use_iod_ready: bool = False,
+    prefetch_w2: bool = True,
+    m0=None,
+):
+    if is_hot != i32(0):
+        _down_item_a8w8_mt1_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            page0,
+            page1,
+            hot_weights,
+            hot_weights.matrix(e_loc),
+            row,
+            start,
+            n,
+            hidden,
+            inter,
+            group,
+            tok_base,
+            wt_base,
+            k_split=k_split,
+            per=per,
+            down_depth=down_depth,
+            item_idx=item_idx,
+            tag=tag,
+            use_iod_ready=use_iod_ready,
+            prefetch_w2=prefetch_w2,
+            m0=m0,
+        )
+    else:
+        _down_item_a8w8_mt1_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            page0,
+            page1,
+            cold_weights,
+            cold_weights.matrix(e_loc),
+            row,
+            start,
+            n,
+            hidden,
+            inter,
+            group,
+            tok_base,
+            wt_base,
+            k_split=k_split,
+            per=per,
+            down_depth=down_depth,
+            item_idx=item_idx,
+            tag=tag,
+            use_iod_ready=use_iod_ready,
+            prefetch_w2=prefetch_w2,
+            m0=m0,
+        )
+
+
+@flyc.jit
+def _run_moe_down_fp8_wide(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    cold_weights: Mxfp8BurstReader,
+    hot_weights: Mxfp8BurstReader,
+    wid,
+    tid,
+    wave,
+    lane,
+    j,
+    B: int,
+    H: int,
+    I: int,
+    E_loc: int,
+    K: int,
+    peer,
+    codec: exchange.LineCodec,
+    two_shot_gpr: int = 0,
+):
+    """Expert-major MXFP8 ``moe_down`` for ``rows > 32`` with ``mtiles=2`` (128-row), ``n <= 16`` M=16 fast path,
+    and per-expert selective ``NT`` data / ``CACHED`` scale policy."""
+    work_base, items_base, tok_base, wt_base = _route_offsets(B, K, E_loc)
+    num_items = _rfl_i32(bufs.moe_route.load(i32(work_base)))
+    has_down_part = hasattr(bufs, "moe_down_part") and hasattr(bufs, "moe_down_cnt")
+    down_splits = getattr(rt, "ink_down_k_splits", 1) if has_down_part else 1
+    groups_128 = H // DOWN_ROWS_128
+    groups_64 = H // tiled.ROWS
+    chunks_i = -(-I // tiled.CHUNK)
+    swz = FP8_WIDE_SWIZZLE_XOR
+
+    if num_items == i32(0):
+        _zero_down_output(ctx, bufs, wid, B, H, peer, codec, two_shot_gpr=two_shot_gpr)
+    elif fx.const_expr(has_down_part):
+        use_split_k = down_splits > 1 and (I % (down_splits * 256) == 0)
+        if use_split_k & (num_items * i32(groups_128) < i32(180)):
+            per = chunks_i // down_splits
+            slice_c_sk = min(WIDE_SLICE_CHUNKS, per)
+            buf_sk_bf16 = (
+                gather_bytes_rows(
+                    _x8_stage_vecs(slice_c_sk, conflict_free=True, swizzle_xor=swz)
+                    * 16,
+                    WIDE_EXPERT_TOKENS,
+                )
+                // 2
+            )
+            page0 = pages.moe_xs
+            page1_sk = _shift_wide_page(pages.moe_xs, buf_sk_bf16)
+            total_units = num_items * i32(groups_64 * down_splits)
+            lo, hi = _wide_unit_bounds(wid, ctx.workers, total_units)
+            g_stride = num_items * i32(down_splits)
+            expected_arrivals = g_stride
+            local_cnt = i32(0)
+            for unit in range(lo, hi, i32(1)):
+                group = _rfl_i32(unit // g_stride)
+                rem = _rfl_i32(unit % g_stride)
+                k_split = _rfl_i32(rem // num_items)
+                item_idx = _rfl_i32(rem % num_items)
+                row = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + j
+                e_loc, start, n, is_hot = _item_hbm_with_hot(
+                    bufs, items_base, num_items, item_idx
+                )
+                _call_down_item_a8w8_mt1_wide(
+                    ctx,
+                    rt,
+                    pages,
+                    bufs,
+                    page0,
+                    page1_sk,
+                    cold_weights,
+                    hot_weights,
+                    e_loc,
+                    row,
+                    start,
+                    n,
+                    H,
+                    I,
+                    group,
+                    tok_base,
+                    wt_base,
+                    is_hot,
+                    k_split=k_split,
+                    per=per,
+                    down_depth=MT2_FP8_DOWN_DEPTH,
+                )
+                local_cnt = local_cnt + i32(1)
+                end_of_group = _rfl_i32(
+                    (
+                        (unit + i32(1) == hi) | ((unit + i32(1)) // g_stride != group)
+                    ).select(i32(1), i32(0))
+                )
+                if end_of_group != i32(0):
+                    _arrive_and_finalize_down_group(
+                        ctx,
+                        pages,
+                        bufs,
+                        group,
+                        local_cnt,
+                        expected_arrivals,
+                        B,
+                        H,
+                        peer,
+                        codec,
+                        tiled.ROWS,
+                        two_shot_gpr=two_shot_gpr,
+                    )
+                    local_cnt = i32(0)
+                else:
+                    fx.barrier()
+        elif fx.const_expr(use_mt2_fp8_wide(H, I, B)):
+            slice_c_dn = min(WIDE_SLICE_CHUNKS, chunks_i)
+            buf_bf16 = (
+                gather_bytes_rows(
+                    _x8_stage_vecs(slice_c_dn, conflict_free=True, swizzle_xor=swz)
+                    * 16,
+                    WIDE_EXPERT_TOKENS,
+                )
+                // 2
+            )
+            page0 = pages.moe_xs
+            page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
+            total_units = num_items * i32(groups_128)
+            lo, hi = _wide_unit_bounds(wid, ctx.workers, total_units)
+            expected_arrivals = num_items
+            local_cnt = i32(0)
+            for unit in range(lo, hi, i32(1)):
+                group128 = _rfl_i32(unit // num_items)
+                item_idx = _rfl_i32(unit % num_items)
+                first0 = group128 * i32(DOWN_ROWS_128) + wave * i32(32)
+                row0 = first0 + j
+                row1 = first0 + i32(16) + j
+                e_loc, start, n, is_hot = _item_hbm_with_hot(
+                    bufs, items_base, num_items, item_idx
+                )
+                _call_down_item_mt2_fp8_wide(
+                    ctx,
+                    rt,
+                    pages,
+                    bufs,
+                    page0,
+                    page1,
+                    cold_weights,
+                    hot_weights,
+                    e_loc,
+                    row0,
+                    row1,
+                    start,
+                    n,
+                    group128,
+                    H,
+                    I,
+                    MT2_FP8_DOWN_DEPTH,
+                    tok_base,
+                    wt_base,
+                    is_hot,
+                )
+                local_cnt = local_cnt + i32(1)
+                end_of_group = _rfl_i32(
+                    (
+                        (unit + i32(1) == hi)
+                        | ((unit + i32(1)) // num_items != group128)
+                    ).select(i32(1), i32(0))
+                )
+                if end_of_group != i32(0):
+                    _arrive_and_finalize_down_group(
+                        ctx,
+                        pages,
+                        bufs,
+                        group128,
+                        local_cnt,
+                        expected_arrivals,
+                        B,
+                        H,
+                        peer,
+                        codec,
+                        DOWN_ROWS_128,
+                        two_shot_gpr=two_shot_gpr,
+                    )
+                    local_cnt = i32(0)
+                else:
+                    fx.barrier()
+        else:
+            slice_c_full = min(WIDE_SLICE_CHUNKS, chunks_i)
+            buf_bf16 = (
+                gather_bytes_rows(
+                    _x8_stage_vecs(slice_c_full, conflict_free=True, swizzle_xor=swz)
+                    * 16,
+                    WIDE_EXPERT_TOKENS,
+                )
+                // 2
+            )
+            page0 = pages.moe_xs
+            page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
+            total_units = num_items * i32(groups_64)
+            lo, hi = _wide_unit_bounds(wid, ctx.workers, total_units)
+            expected_arrivals = num_items
+            local_cnt = i32(0)
+            for unit in range(lo, hi, i32(1)):
+                group = _rfl_i32(unit // num_items)
+                item_idx = _rfl_i32(unit % num_items)
+                row = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + j
+                e_loc, start, n, is_hot = _item_hbm_with_hot(
+                    bufs, items_base, num_items, item_idx
+                )
+                _call_down_item_a8w8_mt1_wide(
+                    ctx,
+                    rt,
+                    pages,
+                    bufs,
+                    page0,
+                    page1,
+                    cold_weights,
+                    hot_weights,
+                    e_loc,
+                    row,
+                    start,
+                    n,
+                    H,
+                    I,
+                    group,
+                    tok_base,
+                    wt_base,
+                    is_hot,
+                )
+                local_cnt = local_cnt + i32(1)
+                end_of_group = _rfl_i32(
+                    (
+                        (unit + i32(1) == hi) | ((unit + i32(1)) // num_items != group)
+                    ).select(i32(1), i32(0))
+                )
+                if end_of_group != i32(0):
+                    _arrive_and_finalize_down_group(
+                        ctx,
+                        pages,
+                        bufs,
+                        group,
+                        local_cnt,
+                        expected_arrivals,
+                        B,
+                        H,
+                        peer,
+                        codec,
+                        tiled.ROWS,
+                        two_shot_gpr=two_shot_gpr,
+                    )
+                    local_cnt = i32(0)
+                else:
+                    fx.barrier()
+    else:
+        m_chunks = -(-B // WIDE_BATCH_TILE)
+        slice_c_full = min(WIDE_SLICE_CHUNKS, chunks_i)
+        buf_bf16 = (
+            mem.gather_bytes(
+                _x8_stage_vecs(slice_c_full, conflict_free=True, swizzle_xor=swz) * 16
+            )
+            // 2
+        )
+        page0 = pages.moe_xs
+        page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
+        if fx.const_expr(use_mt2_fp8_wide(H, I, B)):
+            total_units = m_chunks * groups_128
+            for unit in range(wid, i32(total_units), ctx.workers):
+                m_chunk = _rfl_i32(unit // i32(groups_128))
+                group128 = _rfl_i32(unit % i32(groups_128))
+                m0 = _rfl_i32(m_chunk * i32(WIDE_BATCH_TILE))
+                first0 = group128 * i32(DOWN_ROWS_128) + wave * i32(32)
+                row0 = first0 + j
+                row1 = first0 + i32(16) + j
+                had_item = i32(0)
+                for item_idx in range(i32(0), num_items, i32(1)):
+                    e_loc, start, n, is_hot = _item_hbm_with_hot(
+                        bufs, items_base, num_items, item_idx
+                    )
+                    first_j, sub_n = _item_subslice_for_m0(
+                        bufs, tok_base, start, n, m0, lane
+                    )
+                    if sub_n > i32(0):
+                        if had_item == i32(0):
+                            for idx in range(
+                                tid, i32(WIDE_BATCH_TILE * DOWN_ROWS_128), i32(THREADS)
+                            ):
+                                pages.moe_down_acc[idx] = f32(0.0)
+                            fx.barrier()
+                            had_item = i32(1)
+                        _call_down_item_mt2_fp8_wide(
+                            ctx,
+                            rt,
+                            pages,
+                            bufs,
+                            page0,
+                            page1,
+                            cold_weights,
+                            hot_weights,
+                            e_loc,
+                            row0,
+                            row1,
+                            start + first_j,
+                            sub_n,
+                            group128,
+                            H,
+                            I,
+                            MT2_FP8_DOWN_DEPTH,
+                            tok_base,
+                            wt_base,
+                            is_hot,
+                            m0=m0,
+                        )
+                _down_store_single_wide(
+                    ctx,
+                    pages,
+                    bufs,
+                    m_chunk,
+                    m0,
+                    group128,
+                    B,
+                    H,
+                    peer,
+                    codec,
+                    had_item,
+                    cols=DOWN_ROWS_128,
+                    two_shot_gpr=two_shot_gpr,
+                )
+        else:
+            total_units = m_chunks * groups_64
+            for unit in range(wid, i32(total_units), ctx.workers):
+                m_chunk = _rfl_i32(unit // i32(groups_64))
+                group = _rfl_i32(unit % i32(groups_64))
+                m0 = _rfl_i32(m_chunk * i32(WIDE_BATCH_TILE))
+                row = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + j
+                had_item = i32(0)
+                for item_idx in range(i32(0), num_items, i32(1)):
+                    e_loc, start, n, is_hot = _item_hbm_with_hot(
+                        bufs, items_base, num_items, item_idx
+                    )
+                    first_j, sub_n = _item_subslice_for_m0(
+                        bufs, tok_base, start, n, m0, lane
+                    )
+                    if sub_n > i32(0):
+                        if had_item == i32(0):
+                            for idx in range(
+                                tid, i32(WIDE_BATCH_TILE * tiled.ROWS), i32(THREADS)
+                            ):
+                                pages.moe_down_acc[idx] = f32(0.0)
+                            fx.barrier()
+                            had_item = i32(1)
+                        _call_down_item_a8w8_mt1_wide(
+                            ctx,
+                            rt,
+                            pages,
+                            bufs,
+                            page0,
+                            page1,
+                            cold_weights,
+                            hot_weights,
+                            e_loc,
+                            row,
+                            start + first_j,
+                            sub_n,
+                            H,
+                            I,
+                            group,
+                            tok_base,
+                            wt_base,
+                            is_hot,
+                            m0=m0,
+                        )
+                _down_store_single_wide(
+                    ctx,
+                    pages,
+                    bufs,
+                    m_chunk,
+                    m0,
+                    group,
+                    B,
+                    H,
+                    peer,
+                    codec,
+                    had_item,
+                    two_shot_gpr=two_shot_gpr,
+                )
+
+
+@flyc.jit
+def _call_up_unit_mx_32_wide(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    cold_weights,
+    hot_weights,
+    e_loc,
+    start,
+    n,
+    group32,
+    tok_base: int,
+    is_hot,
+):
+    if is_hot != i32(0):
+        _up_unit_mx_32_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            hot_weights,
+            hot_weights.matrix(e_loc),
+            start,
+            n,
+            group32,
+            tok_base,
+        )
+    else:
+        _up_unit_mx_32_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            cold_weights,
+            cold_weights.matrix(e_loc),
+            start,
+            n,
+            group32,
+            tok_base,
+        )
 
 
 @flyc.jit
@@ -2508,31 +4527,138 @@ def run_moe_up(
             )
     row_groups32 = -(-I // 32)
     if fx.const_expr(B > WIDE_BATCH_TILE):
-        weights = _make_up_weights(rt, site, use_mxfp8, policy=mem.CachePolicy.CACHED)
-        wid = _rfl_i32(ctx.worker)
         work_base, items_base, tok_base, _ = _route_offsets(B, K, E_loc)
         num_items = _rfl_i32(bufs.moe_route.load(i32(work_base)))
-        total_units = num_items * i32(row_groups32)
-        lo, hi = _wide_unit_bounds(wid, ctx.workers, total_units)
-        for unit in range(lo, hi, i32(1)):
-            group32 = _rfl_i32(unit // num_items)
-            item_idx = _rfl_i32(unit % num_items)
-            at_item = i32(items_base) + item_idx * i32(ITEM_WORDS)
-            e_loc = _rfl_i32(bufs.moe_route.load(at_item))
-            start = _rfl_i32(bufs.moe_route.load(at_item + i32(1)))
-            n = _rfl_i32(bufs.moe_route.load(at_item + i32(2)))
-            _up_unit_mx_32_wide(
-                ctx,
-                rt,
-                pages,
-                bufs,
-                weights,
-                weights.matrix(e_loc),
-                start,
-                n,
-                group32,
-                tok_base,
-            )
+        if num_items > i32(0):
+            if fx.const_expr(use_mxfp8):
+                cold_fp8 = _make_up_fp8_reader(
+                    rt,
+                    site,
+                    policy=mem.CachePolicy.NT,
+                    scale_policy=mem.CachePolicy.CACHED,
+                )
+                hot_fp8 = _make_up_fp8_reader(
+                    rt,
+                    site,
+                    policy=mem.CachePolicy.CACHED,
+                    scale_policy=mem.CachePolicy.CACHED,
+                )
+                if fx.const_expr(use_mt2_fp8_wide(rt.ink_hidden, I, B)):
+                    row_groups64 = I // tiled.ROWS
+                    total_units = num_items * i32(row_groups64)
+                    u_lo, u_hi, xcd_count = _wide_xcd_bounds(
+                        ctx, pages, total_units, reverse_xcd=False
+                    )
+                    cnt_x = u_hi - u_lo
+                    if (cnt_x > i32(0)) & (xcd_count > i32(0)):
+                        n_rounds = _rfl_i32((cnt_x + xcd_count - i32(1)) // xcd_count)
+                        for rnd in range(i32(0), n_rounds, i32(1)):
+                            u = _wide_xcd_round_unit(
+                                u_lo, ctx.xcd_rank, xcd_count, rnd, 11
+                            )
+                            if u < u_hi:
+                                group64 = _rfl_i32(u // num_items)
+                                item_idx = _rfl_i32(u % num_items)
+                                e_loc, start, n, is_hot = _item_hbm_with_hot(
+                                    bufs, items_base, num_items, item_idx
+                                )
+                                _call_up_unit_mt2_fp8_wide(
+                                    ctx,
+                                    rt,
+                                    pages,
+                                    bufs,
+                                    cold_fp8,
+                                    hot_fp8,
+                                    e_loc,
+                                    start,
+                                    n,
+                                    group64,
+                                    MT2_FP8_UP_DEPTH,
+                                    tok_base,
+                                    is_hot,
+                                )
+                else:
+                    total_units = num_items * i32(row_groups32)
+                    u_lo, u_hi, xcd_count = _wide_xcd_bounds(
+                        ctx, pages, total_units, reverse_xcd=False
+                    )
+                    cnt_x = u_hi - u_lo
+                    if (cnt_x > i32(0)) & (xcd_count > i32(0)):
+                        n_rounds = _rfl_i32((cnt_x + xcd_count - i32(1)) // xcd_count)
+                        for rnd in range(i32(0), n_rounds, i32(1)):
+                            u = _wide_xcd_round_unit(
+                                u_lo, ctx.xcd_rank, xcd_count, rnd, 11
+                            )
+                            if u < u_hi:
+                                group32 = _rfl_i32(u // num_items)
+                                item_idx = _rfl_i32(u % num_items)
+                                e_loc, start, n, is_hot = _item_hbm_with_hot(
+                                    bufs, items_base, num_items, item_idx
+                                )
+                                if is_hot != i32(0):
+                                    _up_unit_mx_32_fp8_wide(
+                                        ctx,
+                                        rt,
+                                        pages,
+                                        bufs,
+                                        hot_fp8,
+                                        hot_fp8.matrix(e_loc),
+                                        start,
+                                        n,
+                                        group32,
+                                        tok_base,
+                                    )
+                                else:
+                                    _up_unit_mx_32_fp8_wide(
+                                        ctx,
+                                        rt,
+                                        pages,
+                                        bufs,
+                                        cold_fp8,
+                                        cold_fp8.matrix(e_loc),
+                                        start,
+                                        n,
+                                        group32,
+                                        tok_base,
+                                    )
+            else:
+                cold_weights = _make_up_weights(
+                    rt,
+                    site,
+                    False,
+                    policy=mem.CachePolicy.NT,
+                    scale_policy=mem.CachePolicy.CACHED,
+                )
+                hot_weights = _make_up_weights(
+                    rt,
+                    site,
+                    False,
+                    policy=mem.CachePolicy.CACHED,
+                    scale_policy=mem.CachePolicy.CACHED,
+                )
+                total_units = num_items * i32(row_groups32)
+                wid = _rfl_i32(ctx.worker)
+                lo, hi = _wide_unit_bounds(wid, ctx.workers, total_units)
+                for unit in range(lo, hi, i32(1)):
+                    group32 = _rfl_i32(unit // num_items)
+                    item_idx = _rfl_i32(unit % num_items)
+                    e_loc, start, n, is_hot = _item_hbm_with_hot(
+                        bufs, items_base, num_items, item_idx
+                    )
+                    _call_up_unit_mx_32_wide(
+                        ctx,
+                        rt,
+                        pages,
+                        bufs,
+                        cold_weights,
+                        hot_weights,
+                        e_loc,
+                        start,
+                        n,
+                        group32,
+                        tok_base,
+                        is_hot,
+                    )
         return
     weights = _make_up_weights(rt, site, use_mxfp8)
     wid = _rfl_i32(getattr(ctx, "xcd_worker", ctx.worker))
@@ -2564,15 +4690,28 @@ def run_moe_up(
 
 
 def _make_down_weights(
-    rt, site, use_mxfp8: bool, policy: mem.CachePolicy = mem.CachePolicy.NT
+    rt,
+    site,
+    use_mxfp8: bool,
+    policy: mem.CachePolicy = mem.CachePolicy.NT,
+    scale_policy: mem.CachePolicy | None = None,
 ):
     H = rt.ink_hidden
     I = rt.ink_inter
+    s_pol = policy if scale_policy is None else scale_policy
     w2 = ink_engine.weight(rt, WeightKind.MOE_W2, site.position)
     w2s = ink_engine.weight(rt, WeightKind.MOE_W2_SCALE, site.position)
     if use_mxfp8:
+        if s_pol != policy:
+            return _WideMxfp8ShuffledMx(
+                w2, w2s, H, I, data_policy=policy, scale_policy=s_pol
+            )
         return Mxfp8ShuffledMx(w2, w2s, H, I, policy=policy)
     cols = -(-I // tiled.CHUNK) * tiled.CHUNK
+    if s_pol != policy:
+        return _WideMxfp4ShuffledMx(
+            w2, w2s, H, cols, data_policy=policy, scale_policy=s_pol
+        )
     return tiled.Mxfp4ShuffledMx(w2, w2s, H, cols, policy=policy)
 
 
@@ -3529,6 +5668,49 @@ def _down_store_single_wide(
 
 
 @flyc.jit
+def _scatter_down_tile(
+    bufs,
+    tok,
+    wt,
+    acc0,
+    acc1,
+    col0,
+    hidden: int,
+    live,
+    *,
+    cnt=None,
+    single_vstore: bool = False,
+):
+    """Scatter-accumulate one lane's 4 (or 2x4) weighted FP32 down outputs into ``bufs.moe_down_part``,
+    using coalesced 16-byte ``vstore`` when ``count[tok] == 1`` on EP8+ (``single_vstore=True``)."""
+    out0 = [wt * acc0[e] for e in range(4)]
+    vec0 = fx.Vector.from_elements(out0, dtype=fx.Float32)
+    if fx.const_expr(acc1 is not None):
+        out1 = [wt * acc1[e] for e in range(4)]
+        vec1 = fx.Vector.from_elements(out1, dtype=fx.Float32)
+
+    base_off = tok * i32(hidden) + col0
+    if fx.const_expr(single_vstore):
+        if live:
+            if cnt == i32(1):
+                bufs.moe_down_part.vstore(base_off, vec0, 4)
+                if fx.const_expr(acc1 is not None):
+                    bufs.moe_down_part.vstore(base_off + i32(16), vec1, 4)
+            else:
+                for e in fx.range_constexpr(4):
+                    bufs.moe_down_part.atomic_add(base_off + i32(e), out0[e])
+                    if fx.const_expr(acc1 is not None):
+                        bufs.moe_down_part.atomic_add(base_off + i32(16 + e), out1[e])
+        return
+
+    if live:
+        for e in fx.range_constexpr(4):
+            bufs.moe_down_part.atomic_add(base_off + i32(e), out0[e])
+            if fx.const_expr(acc1 is not None):
+                bufs.moe_down_part.atomic_add(base_off + i32(16 + e), out1[e])
+
+
+@flyc.jit
 def _finalize_down_group(
     ctx,
     bufs,
@@ -3540,30 +5722,62 @@ def _finalize_down_group(
     cols: int,
     two_shot_gpr: int = 0,
 ):
-    """Read ``[batch, cols]`` FP32 from ``bufs.moe_down_part``, zero ``moe_down_part`` in-place,
-    and write ``bufs.moe_out`` or push ``PeerLines`` ``peer``."""
+    """Read ``[batch, cols]`` FP32 from ``bufs.moe_down_part`` (batched loads to hide ``sc1`` latency),
+    zero ``moe_down_part`` in-place, and write ``bufs.moe_out`` or push ``PeerLines`` ``peer``."""
     tid = ctx.tid
     wave, lane = tid // i32(LANES), tid % i32(LANES)
     zero4 = fx.Vector.from_elements([f32(0.0)] * 4, dtype=fx.Float32)
+    part_base = bufs.moe_down_part.address(i32(0))
+    bufs.moe_down_part._check_writable()
+
     if fx.const_expr(peer is None):
         vecs_per_row = cols // 4
         out_layout = fx.make_layout((batch, vecs_per_row), (vecs_per_row, 1))
         total_vecs = batch * vecs_per_row
-        for v in range(tid, i32(total_vecs), i32(THREADS)):
-            tok, col_vec = fx.idx2crd(v, out_layout).unpack()
-            part_off = tok * i32(hidden) + group * i32(cols) + col_vec * i32(4)
-            val4 = bufs.moe_down_part.vload(part_off, 4)
-            bufs.moe_down_part.vstore(part_off, zero4, 4)
-            bufs.moe_out.vstore(part_off, val4, 4)
+        batch_k = 8
+        for v0 in range(tid, i32(total_vecs), i32(THREADS * batch_k)):
+            offs_b = []
+            lives_b = []
+            vals_b = []
+            for k in fx.range_constexpr(batch_k):
+                v = v0 + i32(k * THREADS)
+                live = v < i32(total_vecs)
+                safe_v = live.select(v, i32(0))
+                tok, col_vec = fx.idx2crd(safe_v, out_layout).unpack()
+                real_off = tok * i32(hidden) + group * i32(cols) + col_vec * i32(4)
+                eff_off = live.select(real_off, i32(batch * hidden))
+                offs_b.append(real_off)
+                lives_b.append(live)
+                vals_b.append(
+                    fx.Vector(
+                        mem.load(
+                            part_base,
+                            eff_off,
+                            fx.Float32,
+                            4,
+                            mem.CachePolicy.AGENT,
+                            extent=batch * hidden,
+                        )
+                    )
+                )
+            for k in fx.range_constexpr(batch_k):
+                if lives_b[k]:
+                    bufs.moe_down_part.vstore(offs_b[k], zero4, 4)
+                    bufs.moe_out.vstore(offs_b[k], vals_b[k], 4)
         fx.barrier()
         return
 
     lpg = exchange.exchange_lines_per_group(batch)
     n_sub = cols // tiled.ROWS
-    part_base = bufs.moe_down_part.address(i32(0))
-    bufs.moe_down_part._check_writable()
     if fx.const_expr(two_shot_gpr > 0):
         for base_tb in range(wave, i32(n_sub * lpg), i32(WAVES * 4)):
+            in_ranges = []
+            g64s = []
+            blocks = []
+            in_caps = []
+            part_offs = []
+            v_los = []
+            v_his = []
             for k in fx.range_constexpr(4):
                 tb = base_tb + i32(k * WAVES)
                 in_range = tb < i32(n_sub * lpg)
@@ -3581,9 +5795,6 @@ def _finalize_down_group(
                     part_off = safe_tok * i32(hidden) + col_off
                     v_lo = bufs.moe_down_part.vload(part_off, 4)
                     v_hi = bufs.moe_down_part.vload(part_off + i32(4), 4)
-                    if in_range:
-                        bufs.moe_down_part.vstore(part_off, zero4, 4)
-                        bufs.moe_down_part.vstore(part_off + i32(4), zero4, 4)
                 else:
                     part_off = in_capture.select(
                         token * i32(hidden) + col_off, i32(batch * hidden)
@@ -3608,9 +5819,22 @@ def _finalize_down_group(
                             extent=batch * hidden,
                         )
                     )
+                in_ranges.append(in_range)
+                g64s.append(g64)
+                blocks.append(block)
+                in_caps.append(in_capture)
+                part_offs.append(part_off)
+                v_los.append(v_lo)
+                v_his.append(v_hi)
+            for k in fx.range_constexpr(4):
+                if fx.const_expr(batch % exchange.EXCH_TOKENS == 0):
+                    if in_ranges[k]:
+                        bufs.moe_down_part.vstore(part_offs[k], zero4, 4)
+                        bufs.moe_down_part.vstore(part_offs[k] + i32(4), zero4, 4)
+                else:
                     mem.store(
                         part_base,
-                        part_off,
+                        part_offs[k],
                         zero4,
                         fx.Float32,
                         4,
@@ -3619,40 +5843,37 @@ def _finalize_down_group(
                     )
                     mem.store(
                         part_base,
-                        part_off + i32(4),
+                        part_offs[k] + i32(4),
                         zero4,
                         fx.Float32,
                         4,
                         mem.CachePolicy.AGENT,
                         extent=batch * hidden,
                     )
-                values = [v_lo[e] for e in range(4)] + [v_hi[e] for e in range(4)]
+            for k in fx.range_constexpr(4):
+                values = [v_los[k][e] for e in range(4)] + [
+                    v_his[k][e] for e in range(4)
+                ]
                 exchange.push_line_rs(
                     peer,
                     codec,
-                    g64 * i32(lpg) + block,
+                    g64s[k] * i32(lpg) + blocks[k],
                     batch,
                     lane,
                     values,
-                    in_capture,
-                    line_live=in_range,
+                    in_caps[k],
+                    line_live=in_ranges[k],
                     groups_per_rank=two_shot_gpr,
                     publish=False,
                 )
             rtm.wait_stores()
             for k in fx.range_constexpr(4):
-                tb = base_tb + i32(k * WAVES)
-                in_range = tb < i32(n_sub * lpg)
-                safe_tb = in_range.select(tb, i32(0))
-                sub = safe_tb // i32(lpg)
-                block = safe_tb % i32(lpg)
-                g64 = group * i32(n_sub) + sub
                 exchange.publish_line_rs(
                     peer,
                     batch,
-                    g64 * i32(lpg) + block,
+                    g64s[k] * i32(lpg) + blocks[k],
                     lane,
-                    line_live=in_range,
+                    line_live=in_ranges[k],
                     groups_per_rank=two_shot_gpr,
                     drained=True,
                 )
@@ -3789,6 +6010,90 @@ def _zero_down_output(
 
 
 @flyc.jit
+def _flush_grp_cnt_wave0(ctx, bufs, g_base, grp_cnt0, grp_cnt1, num_groups: int):
+    """Drain all ``moe_down_part`` stores once after ``for rnd`` and issue wave-0 parallel ``atomic_add``s."""
+    rtm.wait_stores()
+    fx.barrier()
+    tid = ctx.tid
+    if tid < i32(LANES):
+        lane = tid
+        g0 = g_base + lane
+        if (grp_cnt0 > i32(0)) & (g0 < i32(num_groups)):
+            bufs.moe_down_cnt.atomic_add(g0 * i32(ROUTER_CNT_STRIDE), grp_cnt0)
+        g1 = g_base + i32(64) + lane
+        if (grp_cnt1 > i32(0)) & (g1 < i32(num_groups)):
+            bufs.moe_down_cnt.atomic_add(g1 * i32(ROUTER_CNT_STRIDE), grp_cnt1)
+
+
+@flyc.jit
+def _wait_and_finalize_owned_groups(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    eff_x,
+    xcd_count,
+    num_groups: int,
+    expected_arrivals,
+    batch: int,
+    hidden: int,
+    peer,
+    codec: exchange.LineCodec,
+    cols: int,
+    two_shot_gpr: int = 0,
+):
+    """Statically finalize groups owned by ``(eff_x, xcd_rank)`` so each CTA finalizes ``<= 1`` group."""
+    has_ctrl = hasattr(pages, "control")
+    g_lo = _rfl_i32((eff_x * i32(num_groups)) // i32(8))
+    g_hi = _rfl_i32(((eff_x + i32(1)) * i32(num_groups)) // i32(8))
+    if xcd_count > i32(0):
+        for group in range(g_lo + ctx.xcd_rank, g_hi, xcd_count):
+            cnt_idx = group * i32(ROUTER_CNT_STRIDE)
+            ok0 = (
+                (pages.control[rtm.WorkerWord.ABORTED] == i32(0))
+                if fx.const_expr(has_ctrl)
+                else (i32(1) == i32(1))
+            )
+            if (ctx.tid == i32(0)) & ok0:
+                seen = bufs.moe_down_cnt.load(cnt_idx)
+                if seen != expected_arrivals:
+                    start = rtm.realtime()
+                    timed_out = i32(0)
+                    while (seen != expected_arrivals) & (timed_out == i32(0)):
+                        seen = bufs.moe_down_cnt.load(cnt_idx)
+                        if (rtm.realtime() - start > rt.timeout_ticks) & (
+                            seen != expected_arrivals
+                        ):
+                            timed_out = i32(1)
+                    if timed_out != i32(0):
+                        if fx.const_expr(has_ctrl):
+                            pages.control[rtm.WorkerWord.ABORTED] = i32(1)
+                        rtm.record_error(
+                            rt.sync, rt.mailbox, rtm.ExitStatus.GRID_SYNC_TIMEOUT
+                        )
+                bufs.moe_down_cnt.store(cnt_idx, i32(0))
+            fx.barrier()
+            fx.memory_fence(syncscope=rtm.AGENT, ordering=fx.AtomicOrdering.Acquire)
+            ok1 = (
+                (pages.control[rtm.WorkerWord.ABORTED] == i32(0))
+                if fx.const_expr(has_ctrl)
+                else (i32(1) == i32(1))
+            )
+            if ok1:
+                _finalize_down_group(
+                    ctx,
+                    bufs,
+                    group,
+                    batch,
+                    hidden,
+                    peer,
+                    codec,
+                    cols,
+                    two_shot_gpr=two_shot_gpr,
+                )
+
+
+@flyc.jit
 def _arrive_and_finalize_down_group(
     ctx,
     pages,
@@ -3842,6 +6147,7 @@ def _down_item_mx_wide(
     n,
     hidden: int,
     inter: int,
+    local_experts: int,
     group,
     tok_base: int,
     wt_base: int,
@@ -3862,17 +6168,22 @@ def _down_item_mx_wide(
     gemm0 = tiled.Gemm(page0, max_r, tid, mtiles=1, resident=True, mx8=True)
     gemm1 = tiled.Gemm(page1, max_r, tid, mtiles=1, resident=True, mx8=True)
     n_live = fx.min(fx.max(_rfl_i32(n), i32(1)), i32(max_r))
+    use_single_vstore = (m0 is None) and (k_split is None) and (local_experts <= 64)
 
     toks = []
     wts = []
+    cnts = []
     n_tiles = 2 if m0 is None else 1
     for t in fx.range_constexpr(n_tiles):
         j_tok = i32(t * tiled.TILE) + j
         safe_j = (j_tok < n_live).select(j_tok, i32(0))
-        toks.append(bufs.moe_route.load(i32(tok_base) + start + safe_j))
+        tok_v = bufs.moe_route.load(i32(tok_base) + start + safe_j)
+        toks.append(tok_v)
         wts.append(
             bufs.moe_route.load(i32(wt_base) + start + safe_j).bitcast(fx.Float32)
         )
+        if fx.const_expr(use_single_vstore):
+            cnts.append(bufs.moe_route.load(tok_v))
 
     issue = (
         (lambda k: [weights.issue(matrix, row, k, gemm0.group)])
@@ -3905,11 +6216,18 @@ def _down_item_mx_wide(
         col0 = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + quad * i32(4)
         for t in fx.range_constexpr(2):
             j_tok = i32(t * tiled.TILE) + j
-            base_off = toks[t] * i32(hidden) + col0
-            out_e = [wts[t] * out_vs[t][e] for e in range(4)]
-            if j_tok < n_live:
-                for e in fx.range_constexpr(4):
-                    bufs.moe_down_part.atomic_add(base_off + i32(e), out_e[e])
+            _scatter_down_tile(
+                bufs,
+                toks[t],
+                wts[t],
+                out_vs[t],
+                None,
+                col0,
+                hidden,
+                j_tok < n_live,
+                cnt=cnts[t] if fx.const_expr(use_single_vstore) else None,
+                single_vstore=use_single_vstore,
+            )
     else:
         if j < n_live:
             col_base = (
@@ -3925,12 +6243,131 @@ def _down_item_mx_wide(
 
 
 @flyc.jit
+def _item_hbm_with_hot(bufs, items_base: int, num_items, idx):
+    """Load ``(e_local, start, n, is_hot)`` from ``moe_route`` Region 1 (branchless neighbor check)."""
+    at = i32(items_base) + idx * i32(ITEM_WORDS)
+    e_loc = _rfl_i32(bufs.moe_route.load(at))
+    start = _rfl_i32(bufs.moe_route.load(at + i32(1)))
+    n = _rfl_i32(bufs.moe_route.load(at + i32(2)))
+    has_prev = idx > i32(0)
+    has_next = idx + i32(1) < num_items
+    prev_e = _rfl_i32(bufs.moe_route.load(has_prev.select(at - i32(ITEM_WORDS), at)))
+    next_e = _rfl_i32(bufs.moe_route.load(has_next.select(at + i32(ITEM_WORDS), at)))
+    is_hot = _rfl_i32(
+        ((has_prev & (e_loc == prev_e)) | (has_next & (e_loc == next_e))).select(
+            i32(1), i32(0)
+        )
+    )
+    return e_loc, start, n, is_hot
+
+
+@flyc.jit
+def _wide_xcd_bounds(ctx, pages, total_units, reverse_xcd: bool = False):
+    """XCD-local contiguous unit slice ``[u_lo, u_hi)`` and resident CTA count on this XCD."""
+    xcd_base = _rfl_i32(ctx.worker - ctx.xcd_rank)
+    xcd_count = _rfl_i32(_xcd_count_expr(ctx, pages, ctx.xcd_id))
+    eff_base = (
+        _rfl_i32(ctx.workers - (xcd_base + xcd_count))
+        if fx.const_expr(reverse_xcd)
+        else xcd_base
+    )
+    u_lo = _rfl_i32((eff_base * total_units) // ctx.workers)
+    u_hi = _rfl_i32(((eff_base + xcd_count) * total_units) // ctx.workers)
+    return u_lo, u_hi, xcd_count
+
+
+def _wide_xcd_round_unit(u_lo, xcd_rank, xcd_count, rnd, rot_step: int):
+    r_eff = ((xcd_rank + rnd * i32(rot_step)) % xcd_count) if rot_step else xcd_rank
+    return _rfl_i32(u_lo + rnd * xcd_count + r_eff)
+
+
+def _xcd_count_expr(ctx, pages, x):
+    if hasattr(pages, "control"):
+        return pages.control[i32(rtm.WorkerWord.XCD_COUNT_BASE) + x]
+    return (ctx.workers + i32(7) - x) // i32(8)
+
+
+@flyc.jit
+def _call_down_item_mx_wide(
+    ctx,
+    pages,
+    bufs,
+    page0,
+    page1,
+    cold_weights,
+    hot_weights,
+    e_loc,
+    row,
+    start,
+    n,
+    H: int,
+    I: int,
+    E_loc: int,
+    group,
+    tok_base: int,
+    wt_base: int,
+    is_hot,
+    k_split=None,
+    per: int = 0,
+    use_mxfp8: bool = False,
+    m0=None,
+):
+    if is_hot != i32(0):
+        _down_item_mx_wide(
+            ctx,
+            pages,
+            bufs,
+            page0,
+            page1,
+            hot_weights,
+            hot_weights.matrix(e_loc),
+            row,
+            start,
+            n,
+            H,
+            I,
+            E_loc,
+            group,
+            tok_base,
+            wt_base,
+            k_split=k_split,
+            per=per,
+            use_mxfp8=use_mxfp8,
+            m0=m0,
+        )
+    else:
+        _down_item_mx_wide(
+            ctx,
+            pages,
+            bufs,
+            page0,
+            page1,
+            cold_weights,
+            cold_weights.matrix(e_loc),
+            row,
+            start,
+            n,
+            H,
+            I,
+            E_loc,
+            group,
+            tok_base,
+            wt_base,
+            k_split=k_split,
+            per=per,
+            use_mxfp8=use_mxfp8,
+            m0=m0,
+        )
+
+
+@flyc.jit
 def _run_moe_down_wide(
     ctx,
     rt,
     pages,
     bufs,
-    weights,
+    cold_weights,
+    hot_weights,
     wid,
     tid,
     wave,
@@ -3958,149 +6395,319 @@ def _run_moe_down_wide(
         _zero_down_output(ctx, bufs, wid, B, H, peer, codec, two_shot_gpr=two_shot_gpr)
     elif fx.const_expr(has_down_part):
         use_split_k = down_splits > 1 and (I % (down_splits * 256) == 0)
-        if use_split_k & (num_items * i32(groups_h) < i32(180)):
-            per = chunks_i // down_splits
-            slice_c_sk = min(WIDE_SLICE_CHUNKS, per)
-            buf_sk_bf16 = (
-                gather_bytes_rows(
-                    tiled.mx_row_stride(slice_c_sk) * 2, WIDE_EXPERT_TOKENS
+        page0 = pages.moe_xs
+        if fx.const_expr(use_mxfp8):
+            if use_split_k & (num_items * i32(groups_h) < i32(180)):
+                per = chunks_i // down_splits
+                slice_c_sk = min(WIDE_SLICE_CHUNKS, per)
+                buf_sk_bf16 = (
+                    gather_bytes_rows(
+                        tiled.mx_row_stride(slice_c_sk) * 2, WIDE_EXPERT_TOKENS
+                    )
+                    // 2
                 )
-                // 2
-            )
-            page0 = pages.moe_xs
-            page1_sk = _shift_wide_page(pages.moe_xs, buf_sk_bf16)
-            total_units = num_items * i32(groups_h * down_splits)
-            lo, hi = _wide_unit_bounds(wid, ctx.workers, total_units)
-            g_stride = num_items * i32(down_splits)
-            expected_arrivals = g_stride
-            local_cnt = i32(0)
-            for unit in range(lo, hi, i32(1)):
-                group = _rfl_i32(unit // g_stride)
-                rem = _rfl_i32(unit % g_stride)
-                k_split = _rfl_i32(rem // num_items)
-                item_idx = _rfl_i32(rem % num_items)
-                row = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + j
-                e_loc, start, n = _item_hbm(bufs, items_base, item_idx)
-                _down_item_mx_wide(
+                page1_sk = _shift_wide_page(pages.moe_xs, buf_sk_bf16)
+                total_units_sk = num_items * i32(groups_h * down_splits)
+                u_lo_sk, u_hi_sk, xcd_count_sk = _wide_xcd_bounds(
+                    ctx, pages, total_units_sk, reverse_xcd=False
+                )
+                g_stride_sk = num_items * i32(down_splits)
+                expected_arrivals_sk = g_stride_sk
+                cnt_x_sk = u_hi_sk - u_lo_sk
+                if (cnt_x_sk > i32(0)) & (xcd_count_sk > i32(0)):
+                    g_base_sk = _rfl_i32(u_lo_sk // g_stride_sk)
+                    n_rounds_sk = _rfl_i32(
+                        (cnt_x_sk + xcd_count_sk - i32(1)) // xcd_count_sk
+                    )
+                    gc0_sk_o1, gc1_sk_o1 = i32(0), i32(0)
+                    for rnd in range(i32(0), n_rounds_sk, i32(1)):
+                        u = _wide_xcd_round_unit(
+                            u_lo_sk, ctx.xcd_rank, xcd_count_sk, rnd, 11
+                        )
+                        if u < u_hi_sk:
+                            group = _rfl_i32(u // g_stride_sk)
+                            rem = _rfl_i32(u % g_stride_sk)
+                            k_split = _rfl_i32(rem // num_items)
+                            item_idx = _rfl_i32(rem % num_items)
+                            row = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + j
+                            e_loc, start, n, is_hot = _item_hbm_with_hot(
+                                bufs, items_base, num_items, item_idx
+                            )
+                            _call_down_item_mx_wide(
+                                ctx,
+                                pages,
+                                bufs,
+                                page0,
+                                page1_sk,
+                                cold_weights,
+                                hot_weights,
+                                e_loc,
+                                row,
+                                start,
+                                n,
+                                H,
+                                I,
+                                E_loc,
+                                group,
+                                tok_base,
+                                wt_base,
+                                is_hot,
+                                k_split=k_split,
+                                per=per,
+                                use_mxfp8=use_mxfp8,
+                            )
+                            dg = group - g_base_sk
+                            gc0_sk_o1 = (dg == lane).select(
+                                gc0_sk_o1 + i32(1), gc0_sk_o1
+                            )
+                            gc1_sk_o1 = ((dg - i32(64)) == lane).select(
+                                gc1_sk_o1 + i32(1), gc1_sk_o1
+                            )
+                    _flush_grp_cnt_wave0(
+                        ctx, bufs, g_base_sk, gc0_sk_o1, gc1_sk_o1, groups_h
+                    )
+                _wait_and_finalize_owned_groups(
                     ctx,
+                    rt,
                     pages,
                     bufs,
-                    page0,
-                    page1_sk,
-                    weights,
-                    weights.matrix(e_loc),
-                    row,
-                    start,
-                    n,
+                    ctx.xcd_id,
+                    xcd_count_sk,
+                    groups_h,
+                    expected_arrivals_sk,
+                    B,
                     H,
-                    I,
-                    group,
-                    tok_base,
-                    wt_base,
-                    k_split=k_split,
-                    per=per,
-                    use_mxfp8=use_mxfp8,
+                    peer,
+                    codec,
+                    tiled.ROWS,
+                    two_shot_gpr=two_shot_gpr,
                 )
-                local_cnt = local_cnt + i32(1)
-                end_of_group = _rfl_i32(
-                    (
-                        (unit + i32(1) == hi) | ((unit + i32(1)) // g_stride != group)
-                    ).select(i32(1), i32(0))
-                )
-                if end_of_group != i32(0):
-                    _arrive_and_finalize_down_group(
-                        ctx,
-                        pages,
-                        bufs,
-                        group,
-                        local_cnt,
-                        expected_arrivals,
-                        B,
-                        H,
-                        peer,
-                        codec,
-                        tiled.ROWS,
-                        two_shot_gpr=two_shot_gpr,
+            else:
+                slice_c_full = min(WIDE_SLICE_CHUNKS, chunks_i)
+                buf_bf16 = (
+                    gather_bytes_rows(
+                        tiled.mx_row_stride(slice_c_full) * 2, WIDE_EXPERT_TOKENS
                     )
-                    local_cnt = i32(0)
-                else:
-                    fx.barrier()
+                    // 2
+                )
+                page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
+                total_units = num_items * i32(groups_h)
+                u_lo, u_hi, xcd_count = _wide_xcd_bounds(
+                    ctx, pages, total_units, reverse_xcd=False
+                )
+                expected_arrivals = num_items
+                cnt_x = u_hi - u_lo
+                if (cnt_x > i32(0)) & (xcd_count > i32(0)):
+                    g_base_o1 = _rfl_i32(u_lo // num_items)
+                    n_rounds = _rfl_i32((cnt_x + xcd_count - i32(1)) // xcd_count)
+                    gc0_o1, gc1_o1 = i32(0), i32(0)
+                    for rnd in range(i32(0), n_rounds, i32(1)):
+                        u = _wide_xcd_round_unit(u_lo, ctx.xcd_rank, xcd_count, rnd, 11)
+                        if u < u_hi:
+                            group = _rfl_i32(u // num_items)
+                            item_idx = _rfl_i32(u % num_items)
+                            row = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + j
+                            e_loc, start, n, is_hot = _item_hbm_with_hot(
+                                bufs, items_base, num_items, item_idx
+                            )
+                            _call_down_item_mx_wide(
+                                ctx,
+                                pages,
+                                bufs,
+                                page0,
+                                page1,
+                                cold_weights,
+                                hot_weights,
+                                e_loc,
+                                row,
+                                start,
+                                n,
+                                H,
+                                I,
+                                E_loc,
+                                group,
+                                tok_base,
+                                wt_base,
+                                is_hot,
+                            )
+                            dg = group - g_base_o1
+                            gc0_o1 = (dg == lane).select(gc0_o1 + i32(1), gc0_o1)
+                            gc1_o1 = ((dg - i32(64)) == lane).select(
+                                gc1_o1 + i32(1), gc1_o1
+                            )
+                    _flush_grp_cnt_wave0(ctx, bufs, g_base_o1, gc0_o1, gc1_o1, groups_h)
+                _wait_and_finalize_owned_groups(
+                    ctx,
+                    rt,
+                    pages,
+                    bufs,
+                    ctx.xcd_id,
+                    xcd_count,
+                    groups_h,
+                    expected_arrivals,
+                    B,
+                    H,
+                    peer,
+                    codec,
+                    tiled.ROWS,
+                    two_shot_gpr=two_shot_gpr,
+                )
         else:
-            slice_c_full = min(WIDE_SLICE_CHUNKS, chunks_i)
-            buf_bf16 = (
-                gather_bytes_rows(
-                    tiled.mx_row_stride(slice_c_full) * 2, WIDE_EXPERT_TOKENS
+            if use_split_k & (num_items * i32(groups_h) < i32(180)):
+                per = chunks_i // down_splits
+                slice_c_sk = min(WIDE_SLICE_CHUNKS, per)
+                buf_sk_bf16 = (
+                    gather_bytes_rows(
+                        tiled.mx_row_stride(slice_c_sk) * 2, WIDE_EXPERT_TOKENS
+                    )
+                    // 2
                 )
-                // 2
-            )
-            page0 = pages.moe_xs
-            page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
-            total_units = num_items * i32(groups_h)
-            lo, hi = _wide_unit_bounds(wid, ctx.workers, total_units)
-            expected_arrivals = num_items
-            local_cnt = i32(0)
-            for unit in range(lo, hi, i32(1)):
-                group = _rfl_i32(unit // num_items)
-                item_idx = _rfl_i32(unit % num_items)
-                row = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + j
-                e_loc, start, n = _item_hbm(bufs, items_base, item_idx)
-                _down_item_mx_wide(
-                    ctx,
-                    pages,
-                    bufs,
-                    page0,
-                    page1,
-                    weights,
-                    weights.matrix(e_loc),
-                    row,
-                    start,
-                    n,
-                    H,
-                    I,
-                    group,
-                    tok_base,
-                    wt_base,
-                )
-                local_cnt = local_cnt + i32(1)
-                end_of_group = _rfl_i32(
-                    (
-                        (unit + i32(1) == hi) | ((unit + i32(1)) // num_items != group)
-                    ).select(i32(1), i32(0))
-                )
-                if end_of_group != i32(0):
-                    _arrive_and_finalize_down_group(
+                page1_sk = _shift_wide_page(pages.moe_xs, buf_sk_bf16)
+                total_units_sk = num_items * i32(groups_h * down_splits)
+                lo_sk, hi_sk = _wide_unit_bounds(wid, ctx.workers, total_units_sk)
+                g_stride_sk = num_items * i32(down_splits)
+                expected_arrivals_sk = g_stride_sk
+                local_cnt_sk = i32(0)
+                for unit in range(lo_sk, hi_sk, i32(1)):
+                    group = _rfl_i32(unit // g_stride_sk)
+                    rem = _rfl_i32(unit % g_stride_sk)
+                    k_split = _rfl_i32(rem // num_items)
+                    item_idx = _rfl_i32(rem % num_items)
+                    row = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + j
+                    e_loc, start, n, is_hot = _item_hbm_with_hot(
+                        bufs, items_base, num_items, item_idx
+                    )
+                    _call_down_item_mx_wide(
                         ctx,
                         pages,
                         bufs,
-                        group,
-                        local_cnt,
-                        expected_arrivals,
-                        B,
+                        page0,
+                        page1_sk,
+                        cold_weights,
+                        hot_weights,
+                        e_loc,
+                        row,
+                        start,
+                        n,
                         H,
-                        peer,
-                        codec,
-                        tiled.ROWS,
-                        two_shot_gpr=two_shot_gpr,
+                        I,
+                        E_loc,
+                        group,
+                        tok_base,
+                        wt_base,
+                        is_hot,
+                        k_split=k_split,
+                        per=per,
+                        use_mxfp8=use_mxfp8,
                     )
-                    local_cnt = i32(0)
-                else:
-                    fx.barrier()
+                    local_cnt_sk = local_cnt_sk + i32(1)
+                    end_of_group = _rfl_i32(
+                        (
+                            (unit + i32(1) == hi_sk)
+                            | ((unit + i32(1)) // g_stride_sk != group)
+                        ).select(i32(1), i32(0))
+                    )
+                    if end_of_group != i32(0):
+                        _arrive_and_finalize_down_group(
+                            ctx,
+                            pages,
+                            bufs,
+                            group,
+                            local_cnt_sk,
+                            expected_arrivals_sk,
+                            B,
+                            H,
+                            peer,
+                            codec,
+                            tiled.ROWS,
+                            two_shot_gpr=two_shot_gpr,
+                        )
+                        local_cnt_sk = i32(0)
+                    else:
+                        fx.barrier()
+            else:
+                slice_c_full = min(WIDE_SLICE_CHUNKS, chunks_i)
+                buf_bf16 = (
+                    gather_bytes_rows(
+                        tiled.mx_row_stride(slice_c_full) * 2, WIDE_EXPERT_TOKENS
+                    )
+                    // 2
+                )
+                page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
+                total_units = num_items * i32(groups_h)
+                lo, hi = _wide_unit_bounds(wid, ctx.workers, total_units)
+                expected_arrivals = num_items
+                local_cnt = i32(0)
+                for unit in range(lo, hi, i32(1)):
+                    group = _rfl_i32(unit // num_items)
+                    item_idx = _rfl_i32(unit % num_items)
+                    row = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + j
+                    e_loc, start, n, is_hot = _item_hbm_with_hot(
+                        bufs, items_base, num_items, item_idx
+                    )
+                    _call_down_item_mx_wide(
+                        ctx,
+                        pages,
+                        bufs,
+                        page0,
+                        page1,
+                        cold_weights,
+                        hot_weights,
+                        e_loc,
+                        row,
+                        start,
+                        n,
+                        H,
+                        I,
+                        E_loc,
+                        group,
+                        tok_base,
+                        wt_base,
+                        is_hot,
+                    )
+                    local_cnt = local_cnt + i32(1)
+                    end_of_group = _rfl_i32(
+                        (
+                            (unit + i32(1) == hi)
+                            | ((unit + i32(1)) // num_items != group)
+                        ).select(i32(1), i32(0))
+                    )
+                    if end_of_group != i32(0):
+                        _arrive_and_finalize_down_group(
+                            ctx,
+                            pages,
+                            bufs,
+                            group,
+                            local_cnt,
+                            expected_arrivals,
+                            B,
+                            H,
+                            peer,
+                            codec,
+                            tiled.ROWS,
+                            two_shot_gpr=two_shot_gpr,
+                        )
+                        local_cnt = i32(0)
+                    else:
+                        fx.barrier()
     else:
         # Tiny-shape fallback when down_k_splits == 1 (moe_down_part / moe_down_cnt absent in model.py).
         m_chunks = -(-B // WIDE_BATCH_TILE)
-        slice_c_full = min(WIDE_SLICE_CHUNKS, chunks_i)
-        buf_bf16 = mem.gather_bytes(tiled.mx_row_stride(slice_c_full) * 2) // 2
-        page0 = pages.moe_xs
-        page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
-        total_units = m_chunks * groups_h
-        for unit in range(wid, i32(total_units), ctx.workers):
+        slice_c_tiny = min(WIDE_SLICE_CHUNKS, chunks_i)
+        buf_bf16_tiny = mem.gather_bytes(tiled.mx_row_stride(slice_c_tiny) * 2) // 2
+        page0_tiny = pages.moe_xs
+        page1_tiny = _shift_wide_page(pages.moe_xs, buf_bf16_tiny)
+        total_units_tiny = m_chunks * groups_h
+        for unit in range(wid, i32(total_units_tiny), ctx.workers):
             m_chunk = _rfl_i32(unit // i32(groups_h))
             group = _rfl_i32(unit % i32(groups_h))
             m0 = _rfl_i32(m_chunk * i32(WIDE_BATCH_TILE))
             row = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + j
             had_item = i32(0)
             for item_idx in range(i32(0), num_items, i32(1)):
-                e_loc, start, n = _item_hbm(bufs, items_base, item_idx)
+                e_loc, start, n, is_hot = _item_hbm_with_hot(
+                    bufs, items_base, num_items, item_idx
+                )
                 first_j, sub_n = _item_subslice_for_m0(
                     bufs, tok_base, start, n, m0, lane
                 )
@@ -4112,22 +6719,25 @@ def _run_moe_down_wide(
                             pages.moe_down_acc[idx] = f32(0.0)
                         fx.barrier()
                         had_item = i32(1)
-                    _down_item_mx_wide(
+                    _call_down_item_mx_wide(
                         ctx,
                         pages,
                         bufs,
-                        page0,
-                        page1,
-                        weights,
-                        weights.matrix(e_loc),
+                        page0_tiny,
+                        page1_tiny,
+                        cold_weights,
+                        hot_weights,
+                        e_loc,
                         row,
                         start + first_j,
                         sub_n,
                         H,
                         I,
+                        E_loc,
                         group,
                         tok_base,
                         wt_base,
+                        is_hot,
                         m0=m0,
                     )
             _down_store_single_wide(
@@ -4184,14 +6794,60 @@ def run_moe_down(
     wave, lane = tid // i32(LANES), tid % i32(LANES)
     j = lane % i32(tiled.TILE)
     if fx.const_expr(B > WIDE_BATCH_TILE):
-        weights = _make_down_weights(rt, site, use_mxfp8, policy=mem.CachePolicy.CACHED)
         wid = _rfl_i32(ctx.worker)
+        if fx.const_expr(use_mxfp8):
+            cold_fp8 = _make_down_fp8_reader(
+                rt, site, policy=mem.CachePolicy.NT, scale_policy=mem.CachePolicy.CACHED
+            )
+            hot_fp8 = _make_down_fp8_reader(
+                rt,
+                site,
+                policy=mem.CachePolicy.CACHED,
+                scale_policy=mem.CachePolicy.CACHED,
+            )
+            _run_moe_down_fp8_wide(
+                ctx,
+                rt,
+                pages,
+                bufs,
+                cold_fp8,
+                hot_fp8,
+                wid,
+                tid,
+                wave,
+                lane,
+                j,
+                B,
+                H,
+                I,
+                E_loc,
+                K,
+                peer,
+                codec,
+                two_shot_gpr=two_shot_gpr,
+            )
+            return
+        cold_weights = _make_down_weights(
+            rt,
+            site,
+            False,
+            policy=mem.CachePolicy.NT,
+            scale_policy=mem.CachePolicy.CACHED,
+        )
+        hot_weights = _make_down_weights(
+            rt,
+            site,
+            False,
+            policy=mem.CachePolicy.CACHED,
+            scale_policy=mem.CachePolicy.CACHED,
+        )
         _run_moe_down_wide(
             ctx,
             rt,
             pages,
             bufs,
-            weights,
+            cold_weights,
+            hot_weights,
             wid,
             tid,
             wave,
@@ -4202,7 +6858,7 @@ def run_moe_down(
             I,
             E_loc,
             K,
-            use_mxfp8,
+            False,
             peer,
             codec,
             two_shot_gpr=two_shot_gpr,
@@ -4380,6 +7036,27 @@ def mfma_a8w4(a_fp4, b_fp8, acc, sa, sb, opsel_a: int = 0):
     )
 
 
+def mfma_a8w8(a_fp8, b_fp8, acc, sa, sb, opsel_a: int = 0):
+    """Scaled A8W8 MFMA: ``a_fp8`` (8 i32 MXFP8 weights), ``b_fp8`` (8 i32 MXFP8 activations),
+    hardware byte selection ``opsel_a`` (0..3) on 32-bit weight scale dword ``sa``."""
+    return fx.Vector(
+        fx.rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+            T.vec(4, T.f32),
+            [
+                a_fp8.ir_value(),
+                b_fp8.ir_value(),
+                acc.ir_value(),
+                mx.FMT_FP8,
+                mx.FMT_FP8,
+                opsel_a,
+                sa.ir_value(),
+                0,
+                sb.ir_value(),
+            ],
+        )
+    )
+
+
 class Mxfp4BurstReader(rtm.TraceInvariant):
     """AITER ``(16, 16)`` + ``e8m0_shuffle`` MXFP4 weight reader with precomputed row cursors,
     ``NT`` cache policy, and shared-scale dual-tile issuance (zero bit-shifts, half scale loads)."""
@@ -4458,10 +7135,10 @@ class Mxfp4BurstReader(rtm.TraceInvariant):
             scale_cache: dict[int, fx.Int32] = {}
 
             def issue(k: int):
-                w0 = self.load_data(cur0, k)
-                w1 = self.load_data(cur1, k)
                 if k % 2 == 0:
                     scale_cache[k // 2] = self.load_scale_pair(cur0, k // 2)
+                w0 = self.load_data(cur0, k)
+                w1 = self.load_data(cur1, k)
                 return (w0, w1)
 
             def get_scales(k: int):
@@ -4478,12 +7155,12 @@ class Mxfp4BurstReader(rtm.TraceInvariant):
         sh0, sh1 = cur0[4], cur1[4]
 
         def issue_sep(k: int):
-            w0 = self.load_data(cur0, k)
-            w1 = self.load_data(cur1, k)
             if k % 2 == 0:
                 p = k // 2
                 s0_cache[p] = self.load_scale_pair(cur0, p)
                 s1_cache[p] = self.load_scale_pair(cur1, p)
+            w0 = self.load_data(cur0, k)
+            w1 = self.load_data(cur1, k)
             return (w0, w1)
 
         def get_scales_sep(k: int):
@@ -5257,6 +7934,9 @@ def _step_a8w4_mt2_chunk(
     page_x,
     px_i32,
     quad,
+    *,
+    cur_c: int = 1,
+    x_cur=None,
 ):
     w0, w1 = loaded
     row_bf16 = dst_row_vecs * 8
@@ -5264,28 +7944,35 @@ def _step_a8w4_mt2_chunk(
     sa0, op0, sa1, op1 = get_scales_fn(k_glob)
     t_tiles = len(tok_clamped_list)
 
-    def _read_b(tok_c):
-        bf16_base = tok_c * i32(row_bf16) + i32(c * tiled.MX_ROW)
+    def _read_b(tok_c, c_idx):
+        bf16_base = tok_c * i32(row_bf16) + i32(c_idx * tiled.MX_ROW)
         h0 = page_x.vread(bf16_base + quad * i32(8), 8).bitcast(fx.Int32)
         h1 = page_x.vread(bf16_base + quad * i32(8) + i32(32), 8).bitcast(fx.Int32)
         x_words = fx.Vector.from_elements(
             [h0[0], h0[1], h0[2], h0[3], h1[0], h1[1], h1[2], h1[3]], fx.Int32
         )
         x_scale = px_i32[
-            tok_c * i32(row_i32) + i32(c * (tiled.MX_ROW // 2) + 32) + quad
+            tok_c * i32(row_i32) + i32(c_idx * (tiled.MX_ROW // 2) + 32) + quad
         ]
         return x_words, x_scale
 
-    x_w, x_s = _read_b(tok_clamped_list[0])
+    x_w, x_s = _read_b(tok_clamped_list[0], c) if x_cur is None else x_cur
     out0 = list(acc_pair[0])
     out1 = list(acc_pair[1])
+    x_next = None
     for t in range(t_tiles):
-        ahead = _read_b(tok_clamped_list[t + 1]) if t + 1 < t_tiles else None
+        if t + 1 < t_tiles:
+            ahead = _read_b(tok_clamped_list[t + 1], c)
+        elif c + 1 < cur_c:
+            ahead = _read_b(tok_clamped_list[0], c + 1)
+            x_next = ahead
+        else:
+            ahead = None
         out0[t] = mfma_a8w4(w0, x_w, out0[t], sa0, x_s, opsel_a=op0)
         out1[t] = mfma_a8w4(w1, x_w, out1[t], sa1, x_s, opsel_a=op1)
         if ahead is not None:
             x_w, x_s = ahead
-    return [out0, out1]
+    return [out0, out1], x_next
 
 
 def _run_a8w4_mt2_dblbuf_pipe(
@@ -5307,7 +7994,8 @@ def _run_a8w4_mt2_dblbuf_pipe(
     max_rows: int = WIDE_EXPERT_TOKENS,
     pending=None,
 ):
-    """Plain-Python double-buffered K-superchunk pipeline for dual-tile (``mtiles=2``) A8W4."""
+    """Plain-Python single/double-buffered K-superchunk pipeline for dual-tile (``mtiles=2``) A8W4
+    with 1-chunk-ahead ``ds_read`` prefetch."""
     n_slices = -(-chunks_total // slice_c)
     cur_c0 = min(slice_c, chunks_total)
     _gather_x8_slice_lds(
@@ -5327,8 +8015,10 @@ def _run_a8w4_mt2_dblbuf_pipe(
     if pending is not None:
         w_ring = list(pending)
     else:
-        w_ring = [issue_fn(k) for k in range(min(depth - 1, chunks_total))]
-    fx.rocdl.sched_barrier(0)
+        w_ring = []
+        for k in range(min(depth - 1, chunks_total)):
+            w_ring.append(issue_fn(k))
+            fx.rocdl.sched_barrier(0)
     fx.rocdl.wait_asyncmark(0)
     fx.barrier()
 
@@ -5366,12 +8056,21 @@ def _run_a8w4_mt2_dblbuf_pipe(
                 max_rows=max_rows,
             )
             fx.rocdl.asyncmark()
+        bf16_0 = tok_clamped_list[0] * i32(dst_rv * 8)
+        h0_0 = cur_page.vread(bf16_0 + quad * i32(8), 8).bitcast(fx.Int32)
+        h1_0 = cur_page.vread(bf16_0 + quad * i32(8) + i32(32), 8).bitcast(fx.Int32)
+        xw_0 = fx.Vector.from_elements(
+            [h0_0[0], h0_0[1], h0_0[2], h0_0[3], h1_0[0], h1_0[1], h1_0[2], h1_0[3]],
+            fx.Int32,
+        )
+        xs_0 = px_i32[tok_clamped_list[0] * i32(dst_rv * 4) + i32(32) + quad]
+        x_cur = (xw_0, xs_0)
         for c in range(cur_c):
             k_glob = k0 + c
             if k_glob + (depth - 1) < chunks_total:
                 w_ring.append(issue_fn(k_glob + (depth - 1)))
                 fx.rocdl.sched_barrier(0)
-            acc = _step_a8w4_mt2_chunk(
+            acc, x_cur = _step_a8w4_mt2_chunk(
                 c,
                 k_glob,
                 w_ring.pop(0),
@@ -5382,6 +8081,8 @@ def _run_a8w4_mt2_dblbuf_pipe(
                 cur_page,
                 px_i32,
                 quad,
+                cur_c=cur_c,
+                x_cur=x_cur,
             )
         if s + 1 < n_slices:
             fx.rocdl.wait_asyncmark(0)
@@ -5410,7 +8111,8 @@ def _run_a8w4_slice_dblbuf_pipe(
     pending=None,
     pre_scales=None,
 ):
-    """Plain-Python double-buffered K-superchunk pipeline for single-tile A8W4 Split-K."""
+    """Plain-Python single/double-buffered K-superchunk pipeline for single-tile A8W4 Split-K
+    with 1-chunk-ahead ``ds_read`` prefetch."""
     data_ptr, scale_ptr, data_base, scale_base, tile_shift = cur
     k_start = k_start_pair * i32(2)
     n_slices = -(-per // slice_c)
@@ -5511,6 +8213,7 @@ def _run_a8w4_slice_dblbuf_pipe(
             ]
             return x_words, x_scale
 
+        x_w, x_s = _read_b(tok_clamped_list[0], 0)
         for c in range(cur_c):
             k_glob = k0 + c
             if k_glob + (depth - 1) < per:
@@ -5522,16 +8225,89 @@ def _run_a8w4_slice_dblbuf_pipe(
                 shifted_cache[p] = scale_cache[p].shrui(tile_shift)
             sa = shifted_cache[p]
             op_a = 2 * (k_glob % 2)
-            x_w, x_s = _read_b(tok_clamped_list[0], c)
+            x_next = None
             for t in range(t_tiles):
-                ahead = _read_b(tok_clamped_list[t + 1], c) if t + 1 < t_tiles else None
+                if t + 1 < t_tiles:
+                    ahead = _read_b(tok_clamped_list[t + 1], c)
+                elif c + 1 < cur_c:
+                    ahead = _read_b(tok_clamped_list[0], c + 1)
+                    x_next = ahead
+                else:
+                    ahead = None
                 acc0[t] = mfma_a8w4(w_data, x_w, acc0[t], sa, x_s, opsel_a=op_a)
                 if ahead is not None:
                     x_w, x_s = ahead
+            if x_next is not None:
+                x_w, x_s = x_next
         if s + 1 < n_slices:
             fx.rocdl.wait_asyncmark(0)
             fx.barrier()
     return acc0
+
+
+@flyc.jit
+def _quantize_act_lds_wide(
+    tid,
+    act_ptr,
+    bufs,
+    start,
+    n_live,
+    group_idx,
+    inter: int,
+    width: int,
+    stride: int,
+    max_tokens: int,
+):
+    """Conflict-free MXFP8 quantizer for wide ``act_2d[max_tokens, stride]`` (``width = 64``,
+    ``stride = 68``). Zero bank conflicts on both ``ds_write_b128`` and ``ds_read_b128``."""
+    subs_per_chunk = tiled.CHUNK // width
+    act8_stride = x8_row_bf16(inter)
+    k_chunk = group_idx // i32(subs_per_chunk)
+    sub = group_idx % i32(subs_per_chunk)
+    act_2d = fx.make_view(act_ptr, fx.make_layout((max_tokens, stride), (stride, 1)))
+    ragged = inter % tiled.CHUNK != 0
+    row_groups = -(-inter // width) if ragged else 0
+    rem_subs = (subs_per_chunk - (row_groups % subs_per_chunk)) if ragged else 0
+    cols_per_tok = width // 8
+
+    # 16 tokens/pass, 1 token per 16 lanes (lane16 < 8 active) -> (4, 0) on ds_read_b128.
+    for t_base in fx.range_constexpr(0, max_tokens, WIDE_M16_TOKENS):
+        tok_j = tid // i32(16)
+        lane16 = tid % i32(16)
+        in_half = lane16 < i32(8)
+        col8 = lane16 % i32(8)
+        row_tok = i32(t_base) + tok_j
+        if in_half & (row_tok < n_live):
+            vals = [act_2d[row_tok, col8 * i32(8) + i32(e)] for e in range(8)]
+            words, code = mx.mxfp8_lanes(vals)
+            a = start + row_tok
+            base = a * i32(act8_stride) + k_chunk * i32(tiled.MX_ROW)
+            col_in_chunk = sub * i32(cols_per_tok) + col8
+            bufs.moe_act8.vstore(
+                base + col_in_chunk * i32(4),
+                fx.Vector.from_elements(words, fx.Int32).bitcast(fx.BFloat16),
+                4,
+            )
+            if (col8 & i32(3)) == i32(0):
+                bufs.moe_act8.vstore(
+                    base + i32(tiled.CHUNK // 2) + (col_in_chunk >> i32(2)) * i32(2),
+                    fx.Vector.from_elements([code], fx.Int32).bitcast(fx.BFloat16),
+                    2,
+                )
+            if fx.const_expr(ragged) and (group_idx == i32(row_groups - 1)):
+                zero4 = fx.Vector.from_elements([i32(0), i32(0)], fx.Int32).bitcast(
+                    fx.BFloat16
+                )
+                zero2 = fx.Vector.from_elements([i32(0)], fx.Int32).bitcast(fx.BFloat16)
+                for rs in fx.range_constexpr(rem_subs):
+                    rc_col = (sub + i32(1 + rs)) * i32(cols_per_tok) + col8
+                    bufs.moe_act8.vstore(base + rc_col * i32(4), zero4, 4)
+                    if (col8 & i32(3)) == i32(0):
+                        bufs.moe_act8.vstore(
+                            base + i32(tiled.CHUNK // 2) + (rc_col >> i32(2)) * i32(2),
+                            zero2,
+                            2,
+                        )
 
 
 @flyc.jit
@@ -5552,17 +8328,14 @@ def _up_unit_mt2_wide(
     use_iod_ready: bool,
     tok_base: int,
 ):
-    """64-row (``mtiles=2``) fused ``gate+up`` A8W4 unit for ``rows > 32`` using 3-chunk
-    double-buffered 32-row ``moe_xs`` staging (<= 32 KiB) and HBM worklist token indices."""
+    """64-row (``mtiles=2``) fused ``gate+up`` A8W4 unit for ``rows > 32`` with ``n <= 16`` (M=16,
+    9-chunk ping-pong) fast path, ``17 <= n <= 32`` (M=32, 5-chunk ping-pong) path, and
+    conflict-free ``act_2d`` staging (stride 68)."""
     H = rt.ink_hidden
     I = rt.ink_inter
     gate_cap = rt.ink_gate_cap
     up_cap = rt.ink_up_cap
     chunks = H // tiled.CHUNK
-    slice_c = min(WIDE_SLICE_CHUNKS, chunks)
-    buf_bf16 = gather_bytes_rows(x8_cf_row_vecs(slice_c) * 16, WIDE_EXPERT_TOKENS) // 2
-    page0 = pages.moe_xs
-    page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
 
     tid = ctx.tid
     wave, lane = tid // i32(LANES), tid % i32(LANES)
@@ -5574,7 +8347,7 @@ def _up_unit_mt2_wide(
     cur_g = weights.cursor(matrix, gate_row, quad)
     cur_u = weights.cursor(matrix, up_row, quad)
 
-    n_live = fx.min(fx.max(_rfl_i32(n), i32(1)), i32(WIDE_EXPERT_TOKENS))
+    n_u = _rfl_i32(n)
     act_i32_ptr = fx.recast_iter(
         fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Shared, 16),
         pages.moe_act_lds.ptr,
@@ -5582,62 +8355,219 @@ def _up_unit_mt2_wide(
     act_i32 = fx.make_view(
         act_i32_ptr, fx.make_layout((WIDE_EXPERT_TOKENS * tiled.ROWS,), (1,))
     )
-    if tid < n_live:
+    n_clamped = fx.min(fx.max(n_u, i32(1)), i32(WIDE_EXPERT_TOKENS))
+    if tid < n_clamped:
         act_i32[tid] = bufs.moe_route.load(i32(tok_base) + start + tid)
     fx.barrier()
 
+    col64 = wave * i32(tiled.TILE) + quad * i32(4)
+
+    if n_u <= i32(WIDE_M16_TOKENS):
+        issue_fn, get_scales_fn = weights.make_dual_state(
+            cur_g, cur_u, chunks, shared_scale=(weights.half != 0)
+        )
+        n_live = fx.min(fx.max(n_u, i32(1)), i32(WIDE_M16_TOKENS))
+        slice_c = min(WIDE_M16_UP_SLICE_CHUNKS, chunks)
+        buf_bf16 = gather_bytes_rows(x8_cf_row_vecs(slice_c) * 16, WIDE_M16_TOKENS) // 2
+        page0 = pages.moe_xs
+        page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
+        source_row = lambda tok: act_i32[fx.min(tok, n_live - i32(1))]
+        tok_clamped_list = [fx.min(j, n_live - i32(1))]
+        gate_vs, up_vs = _run_a8w4_mt2_dblbuf_pipe(
+            page0,
+            page1,
+            issue_fn,
+            get_scales_fn,
+            chunks,
+            slice_c,
+            up_depth,
+            bufs.moe_x8.address(i32(0)),
+            source_row,
+            x8_row_bytes(H),
+            tid,
+            n_live,
+            tok_clamped_list,
+            quad,
+            max_rows=WIDE_M16_TOKENS,
+        )
+        act_2d = fx.make_view(
+            pages.moe_act_lds.ptr, fx.make_layout((WIDE_M16_TOKENS, 68), (68, 1))
+        )
+        if j < n_live:
+            vals = _situ_batch(
+                [gate_vs[0][e] for e in range(4)],
+                [up_vs[0][e] for e in range(4)],
+                gate_cap,
+                up_cap,
+            )
+            for e in fx.range_constexpr(4):
+                act_2d[j, col64 + i32(e)] = vals[e]
+        fx.barrier()
+        _quantize_act_lds_wide(
+            tid,
+            pages.moe_act_lds.ptr,
+            bufs,
+            start,
+            n_live,
+            group64,
+            I,
+            tiled.ROWS,
+            68,
+            WIDE_M16_TOKENS,
+        )
+    else:
+        issue_fn, get_scales_fn = weights.make_dual_state(
+            cur_g, cur_u, chunks, shared_scale=(weights.half != 0)
+        )
+        n_live = n_clamped
+        slice_c = min(WIDE_M32_SLICE_CHUNKS, chunks)
+        buf_bf16 = (
+            gather_bytes_rows(x8_cf_row_vecs(slice_c) * 16, WIDE_EXPERT_TOKENS) // 2
+        )
+        page0 = pages.moe_xs
+        page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
+        source_row = lambda tok: act_i32[fx.min(tok, n_live - i32(1))]
+        tok_clamped_list = [
+            fx.min(j, n_live - i32(1)),
+            fx.min(i32(tiled.TILE) + j, n_live - i32(1)),
+        ]
+        gate_vs, up_vs = _run_a8w4_mt2_dblbuf_pipe(
+            page0,
+            page1,
+            issue_fn,
+            get_scales_fn,
+            chunks,
+            slice_c,
+            up_depth,
+            bufs.moe_x8.address(i32(0)),
+            source_row,
+            x8_row_bytes(H),
+            tid,
+            n_live,
+            tok_clamped_list,
+            quad,
+            max_rows=WIDE_EXPERT_TOKENS,
+        )
+        # Ensure all waves finish reading moe_xs before reusing moe_xs for conflict-free [32, 68] act_2d.
+        fx.barrier()
+        xs_f32_ptr = fx.recast_iter(
+            fx.PointerType.get(fx.Float32.ir_type, fx.AddressSpace.Shared, 16),
+            pages.moe_xs.view.ptr,
+        )
+        act_2d = fx.make_view(
+            xs_f32_ptr, fx.make_layout((WIDE_EXPERT_TOKENS, 68), (68, 1))
+        )
+        for t in fx.range_constexpr(2):
+            j_tok = i32(t * tiled.TILE) + j
+            if j_tok < n_live:
+                vals = _situ_batch(
+                    [gate_vs[t][e] for e in range(4)],
+                    [up_vs[t][e] for e in range(4)],
+                    gate_cap,
+                    up_cap,
+                )
+                for e in fx.range_constexpr(4):
+                    act_2d[j_tok, col64 + i32(e)] = vals[e]
+        fx.barrier()
+        _quantize_act_lds_wide(
+            tid,
+            xs_f32_ptr,
+            bufs,
+            start,
+            n_live,
+            group64,
+            I,
+            tiled.ROWS,
+            68,
+            WIDE_EXPERT_TOKENS,
+        )
+    _signal_exp_done(ctx, rt, bufs, item_idx, row_groups64, tag, use_iod_ready)
+
+
+@flyc.jit
+def _down_mt2_wide_case(
+    ctx,
+    pages,
+    bufs,
+    page0,
+    page1,
+    weights: Mxfp4BurstReader,
+    cur0,
+    cur1,
+    chunks_i: int,
+    down_depth: int,
+    hidden: int,
+    inter: int,
+    start,
+    n_u,
+    group128,
+    tok_base: int,
+    wt_base: int,
+    *,
+    is_m16: bool,
+    use_single_vstore: bool = False,
+):
+    tid = ctx.tid
+    wave, lane = tid // i32(LANES), tid % i32(LANES)
+    quad, j = lane // i32(tiled.TILE), lane % i32(tiled.TILE)
     issue_fn, get_scales_fn = weights.make_dual_state(
-        cur_g, cur_u, chunks, shared_scale=(weights.half != 0)
+        cur0, cur1, chunks_i, shared_scale=True
     )
-    source_row = lambda tok: act_i32[fx.min(tok, n_live - i32(1))]
+    max_r = WIDE_M16_TOKENS if is_m16 else WIDE_EXPERT_TOKENS
+    n_tiles = 1 if is_m16 else 2
+    slice_c = min(
+        WIDE_M16_DOWN_SLICE_CHUNKS if is_m16 else WIDE_M32_SLICE_CHUNKS, chunks_i
+    )
+    n_live = fx.min(fx.max(n_u, i32(1)), i32(max_r))
+    toks = []
+    wts = []
+    cnts = []
+    for t in fx.range_constexpr(n_tiles):
+        j_tok = i32(t * tiled.TILE) + j
+        safe_j = (j_tok < n_live).select(j_tok, i32(0))
+        tok_v = bufs.moe_route.load(i32(tok_base) + start + safe_j)
+        toks.append(tok_v)
+        wts.append(
+            bufs.moe_route.load(i32(wt_base) + start + safe_j).bitcast(fx.Float32)
+        )
+        if fx.const_expr(use_single_vstore):
+            cnts.append(bufs.moe_route.load(tok_v))
     tok_clamped_list = [
-        fx.min(j, n_live - i32(1)),
-        fx.min(i32(tiled.TILE) + j, n_live - i32(1)),
+        fx.min(i32(t * tiled.TILE) + j, n_live - i32(1)) for t in range(n_tiles)
     ]
-    gate_vs, up_vs = _run_a8w4_mt2_dblbuf_pipe(
+    src_act = lambda tok: start + fx.min(tok, n_live - i32(1))
+    acc0s, acc1s = _run_a8w4_mt2_dblbuf_pipe(
         page0,
-        page1,
+        page0 if is_m16 else page1,
         issue_fn,
         get_scales_fn,
-        chunks,
+        chunks_i,
         slice_c,
-        up_depth,
-        bufs.moe_x8.address(i32(0)),
-        source_row,
-        x8_row_bytes(H),
+        down_depth,
+        bufs.moe_act8.address(i32(0)),
+        src_act,
+        x8_row_bytes(inter),
         tid,
         n_live,
         tok_clamped_list,
         quad,
-        max_rows=WIDE_EXPERT_TOKENS,
+        max_rows=max_r,
     )
-
-    act_2d = fx.make_view(
-        pages.moe_act_lds.ptr,
-        fx.make_layout((WIDE_EXPERT_TOKENS, tiled.ROWS), (tiled.ROWS, 1)),
-    )
-    col64 = wave * i32(tiled.TILE) + quad * i32(4)
-    for t in fx.range_constexpr(2):
+    col0 = group128 * i32(DOWN_ROWS_128) + wave * i32(32) + quad * i32(4)
+    for t in fx.range_constexpr(n_tiles):
         j_tok = i32(t * tiled.TILE) + j
-        if j_tok < n_live:
-            for e in fx.range_constexpr(4):
-                act_2d[j_tok, col64 + i32(e)] = _situ(
-                    gate_vs[t][e], up_vs[t][e], gate_cap, up_cap
-                )
-    fx.barrier()
-    _quantize_act_lds_group(
-        tid,
-        pages,
-        bufs,
-        start,
-        n_live,
-        group64,
-        I,
-        tiled.ROWS,
-        direct_act8=True,
-        max_tokens=WIDE_EXPERT_TOKENS,
-    )
-    _signal_exp_done(ctx, rt, bufs, item_idx, row_groups64, tag, use_iod_ready)
+        _scatter_down_tile(
+            bufs,
+            toks[t],
+            wts[t],
+            acc0s[t],
+            acc1s[t],
+            col0,
+            hidden,
+            j_tok < n_live,
+            cnt=cnts[t] if fx.const_expr(use_single_vstore) else None,
+            single_vstore=use_single_vstore,
+        )
 
 
 @flyc.jit
@@ -5666,49 +8596,160 @@ def _down_item_mt2_wide(
     prefetch_w2: bool = True,
     m0=None,
 ):
-    """Compute 128-row A8W4 down projection for up to 32 tokens with W2 prefetch overlapped with
-    ``_wait_exp_ready`` and scatter-add FP32 into ``bufs.moe_down_part`` (or ``moe_down_acc`` fallback)."""
+    """Compute 128-row A8W4 down projection with ``n <= 16`` (M=16, 18-chunk single-buffer) fast path
+    and ``17 <= n <= 32`` (M=32, 5-chunk ping-pong) path, scatter-adding FP32 into ``moe_down_part``."""
     tid = ctx.tid
     wave, lane = tid // i32(LANES), tid % i32(LANES)
     quad, j = lane // i32(tiled.TILE), lane % i32(tiled.TILE)
     chunks_i = -(-inter // tiled.CHUNK)
-    slice_c = min(WIDE_SLICE_CHUNKS, chunks_i)
-    max_r = WIDE_EXPERT_TOKENS if m0 is None else EXPERT_TOKENS
-    n_live = fx.min(fx.max(_rfl_i32(n), i32(1)), i32(max_r))
-    n_tiles = 2 if m0 is None else 1
-    tok_clamped_list = [
-        fx.min(i32(t * tiled.TILE) + j, n_live - i32(1)) for t in range(n_tiles)
-    ]
+    cur0 = weights.cursor(matrix, row0, quad)
+    cur1 = weights.cursor(matrix, row1, quad)
 
+    if fx.const_expr(m0 is not None):
+        issue_fn, get_scales_fn = weights.make_dual_state(
+            cur0, cur1, chunks_i, shared_scale=True
+        )
+        n_live = fx.min(fx.max(_rfl_i32(n), i32(1)), i32(EXPERT_TOKENS))
+        tok_clamped_list = [fx.min(j, n_live - i32(1))]
+        safe_j = (j < n_live).select(j, i32(0))
+        tok0 = bufs.moe_route.load(i32(tok_base) + start + safe_j)
+        wt0 = bufs.moe_route.load(i32(wt_base) + start + safe_j).bitcast(fx.Float32)
+        src_act = lambda tok: start + fx.min(tok, n_live - i32(1))
+        acc0s, acc1s = _run_a8w4_mt2_dblbuf_pipe(
+            page0,
+            page1,
+            issue_fn,
+            get_scales_fn,
+            chunks_i,
+            min(WIDE_SLICE_CHUNKS, chunks_i),
+            down_depth,
+            bufs.moe_act8.address(i32(0)),
+            src_act,
+            x8_row_bytes(inter),
+            tid,
+            n_live,
+            tok_clamped_list,
+            quad,
+            max_rows=EXPERT_TOKENS,
+            pending=None,
+        )
+        if j < n_live:
+            col_base0 = (
+                (tok0 - m0) * i32(DOWN_ROWS_128) + wave * i32(32) + quad * i32(4)
+            )
+            for e in fx.range_constexpr(4):
+                pages.moe_down_acc[col_base0 + i32(e)] = (
+                    pages.moe_down_acc[col_base0 + i32(e)] + wt0 * acc0s[0][e]
+                )
+                pages.moe_down_acc[col_base0 + i32(16 + e)] = (
+                    pages.moe_down_acc[col_base0 + i32(16 + e)] + wt0 * acc1s[0][e]
+                )
+        fx.barrier()
+        return
+
+    use_single_vstore = rt.ink_local_experts <= 64
+    n_u = _rfl_i32(n)
+    if fx.const_expr(item_idx is not None):
+        _wait_exp_ready(ctx, rt, pages, bufs, item_idx, tag, use_iod_ready)
+
+    if n_u <= i32(WIDE_M16_TOKENS):
+        _down_mt2_wide_case(
+            ctx,
+            pages,
+            bufs,
+            page0,
+            page1,
+            weights,
+            cur0,
+            cur1,
+            chunks_i,
+            down_depth,
+            hidden,
+            inter,
+            start,
+            n_u,
+            group128,
+            tok_base,
+            wt_base,
+            is_m16=True,
+            use_single_vstore=use_single_vstore,
+        )
+    else:
+        _down_mt2_wide_case(
+            ctx,
+            pages,
+            bufs,
+            page0,
+            page1,
+            weights,
+            cur0,
+            cur1,
+            chunks_i,
+            down_depth,
+            hidden,
+            inter,
+            start,
+            n_u,
+            group128,
+            tok_base,
+            wt_base,
+            is_m16=False,
+            use_single_vstore=use_single_vstore,
+        )
+
+
+@flyc.jit
+def _down_slice_wide_case(
+    ctx,
+    pages,
+    bufs,
+    page0,
+    page1,
+    weights: Mxfp4BurstReader,
+    cur,
+    k_start_pair,
+    per: int,
+    down_depth: int,
+    hidden: int,
+    inter: int,
+    start,
+    n_u,
+    group64,
+    tok_base: int,
+    wt_base: int,
+    pending,
+    pre_scales,
+    *,
+    is_m16: bool,
+):
+    tid = ctx.tid
+    wave, lane = tid // i32(LANES), tid % i32(LANES)
+    quad, j = lane // i32(tiled.TILE), lane % i32(tiled.TILE)
+    max_r = WIDE_M16_TOKENS if is_m16 else WIDE_EXPERT_TOKENS
+    n_tiles = 1 if is_m16 else 2
+    slice_c = min(WIDE_M16_DOWN_SLICE_CHUNKS if is_m16 else WIDE_M32_SLICE_CHUNKS, per)
+    n_live = fx.min(fx.max(n_u, i32(1)), i32(max_r))
     toks = []
     wts = []
     for t in fx.range_constexpr(n_tiles):
         j_tok = i32(t * tiled.TILE) + j
         safe_j = (j_tok < n_live).select(j_tok, i32(0))
-        toks.append(bufs.moe_route.load(i32(tok_base) + start + safe_j))
+        tok_v = bufs.moe_route.load(i32(tok_base) + start + safe_j)
+        toks.append(tok_v)
         wts.append(
             bufs.moe_route.load(i32(wt_base) + start + safe_j).bitcast(fx.Float32)
         )
-
-    cur0 = weights.cursor(matrix, row0, quad)
-    cur1 = weights.cursor(matrix, row1, quad)
-    issue_fn, get_scales_fn = weights.make_dual_state(
-        cur0, cur1, chunks_i, shared_scale=True
-    )
-    pending = None
-    if fx.const_expr((item_idx is not None) and prefetch_w2):
-        pending = [issue_fn(k) for k in range(min(down_depth - 1, chunks_i))]
-        fx.rocdl.sched_barrier(0)
-    if fx.const_expr(item_idx is not None):
-        _wait_exp_ready(ctx, rt, pages, bufs, item_idx, tag, use_iod_ready)
-
+    tok_clamped_list = [
+        fx.min(i32(t * tiled.TILE) + j, n_live - i32(1)) for t in range(n_tiles)
+    ]
     src_act = lambda tok: start + fx.min(tok, n_live - i32(1))
-    acc0s, acc1s = _run_a8w4_mt2_dblbuf_pipe(
+    acc0s = _run_a8w4_slice_dblbuf_pipe(
         page0,
         page1,
-        issue_fn,
-        get_scales_fn,
-        chunks_i,
+        weights,
+        cur,
+        k_start_pair,
+        per,
         slice_c,
         down_depth,
         bufs.moe_act8.address(i32(0)),
@@ -5720,32 +8761,22 @@ def _down_item_mt2_wide(
         quad,
         max_rows=max_r,
         pending=pending,
+        pre_scales=pre_scales,
     )
-
-    if fx.const_expr(m0 is None):
-        col0 = group128 * i32(DOWN_ROWS_128) + wave * i32(32) + quad * i32(4)
-        for t in fx.range_constexpr(2):
-            j_tok = i32(t * tiled.TILE) + j
-            base_off = toks[t] * i32(hidden) + col0
-            out0 = [wts[t] * acc0s[t][e] for e in range(4)]
-            out1 = [wts[t] * acc1s[t][e] for e in range(4)]
-            if j_tok < n_live:
-                for e in fx.range_constexpr(4):
-                    bufs.moe_down_part.atomic_add(base_off + i32(e), out0[e])
-                    bufs.moe_down_part.atomic_add(base_off + i32(16 + e), out1[e])
-    else:
-        if j < n_live:
-            col_base0 = (
-                (toks[0] - m0) * i32(DOWN_ROWS_128) + wave * i32(32) + quad * i32(4)
-            )
-            for e in fx.range_constexpr(4):
-                pages.moe_down_acc[col_base0 + i32(e)] = (
-                    pages.moe_down_acc[col_base0 + i32(e)] + wts[0] * acc0s[0][e]
-                )
-                pages.moe_down_acc[col_base0 + i32(16 + e)] = (
-                    pages.moe_down_acc[col_base0 + i32(16 + e)] + wts[0] * acc1s[0][e]
-                )
-        fx.barrier()
+    col0 = group64 * i32(tiled.ROWS) + wave * i32(tiled.TILE) + quad * i32(4)
+    for t in fx.range_constexpr(n_tiles):
+        j_tok = i32(t * tiled.TILE) + j
+        _scatter_down_tile(
+            bufs,
+            toks[t],
+            wts[t],
+            acc0s[t],
+            None,
+            col0,
+            hidden,
+            j_tok < n_live,
+            single_vstore=False,
+        )
 
 
 @flyc.jit
@@ -5774,29 +8805,13 @@ def _down_item_a8w4_slice_wide(
     use_iod_ready: bool,
     prefetch_w2: bool,
 ):
-    """64-row K-split A8W4 down slice for ``rows > 32`` with ``_wait_exp_ready`` + FP32 scatter-accumulate."""
+    """64-row K-split A8W4 down slice for ``rows > 32`` with ``n <= 16`` (M=16) fast path."""
     tid = ctx.tid
-    wave, lane = tid // i32(LANES), tid % i32(LANES)
-    quad, j = lane // i32(tiled.TILE), lane % i32(tiled.TILE)
-    n_live = fx.min(fx.max(_rfl_i32(n), i32(1)), i32(WIDE_EXPERT_TOKENS))
-    tok_clamped_list = [
-        fx.min(j, n_live - i32(1)),
-        fx.min(i32(tiled.TILE) + j, n_live - i32(1)),
-    ]
-
-    toks = []
-    wts = []
-    for t in fx.range_constexpr(2):
-        j_tok = i32(t * tiled.TILE) + j
-        safe_j = (j_tok < n_live).select(j_tok, i32(0))
-        toks.append(bufs.moe_route.load(i32(tok_base) + start + safe_j))
-        wts.append(
-            bufs.moe_route.load(i32(wt_base) + start + safe_j).bitcast(fx.Float32)
-        )
-
+    lane = tid % i32(LANES)
+    quad = lane // i32(tiled.TILE)
+    n_u = _rfl_i32(n)
     cur = weights.cursor(matrix, row, quad)
     k_start_pair = k_split * i32(per // 2)
-    slice_c = min(WIDE_SLICE_CHUNKS, per)
     pending, pre_scales = _preissue_slice_w2(
         weights, cur, k_start_pair, min(down_depth - 1, per), prefetch_w2
     )
@@ -5804,36 +8819,274 @@ def _down_item_a8w4_slice_wide(
         fx.rocdl.sched_barrier(0)
     _wait_exp_ready(ctx, rt, pages, bufs, item_idx, tag, use_iod_ready)
 
-    src_act = lambda tok: start + fx.min(tok, n_live - i32(1))
-    acc0s = _run_a8w4_slice_dblbuf_pipe(
-        page0,
-        page1,
-        weights,
-        cur,
-        k_start_pair,
-        per,
-        slice_c,
-        down_depth,
-        bufs.moe_act8.address(i32(0)),
-        src_act,
-        x8_row_bytes(inter),
-        tid,
-        n_live,
-        tok_clamped_list,
-        quad,
-        max_rows=WIDE_EXPERT_TOKENS,
-        pending=pending,
-        pre_scales=pre_scales,
-    )
+    if n_u <= i32(WIDE_M16_TOKENS):
+        _down_slice_wide_case(
+            ctx,
+            pages,
+            bufs,
+            page0,
+            page1,
+            weights,
+            cur,
+            k_start_pair,
+            per,
+            down_depth,
+            hidden,
+            inter,
+            start,
+            n_u,
+            group64,
+            tok_base,
+            wt_base,
+            pending,
+            pre_scales,
+            is_m16=True,
+        )
+    else:
+        _down_slice_wide_case(
+            ctx,
+            pages,
+            bufs,
+            page0,
+            page1,
+            weights,
+            cur,
+            k_start_pair,
+            per,
+            down_depth,
+            hidden,
+            inter,
+            start,
+            n_u,
+            group64,
+            tok_base,
+            wt_base,
+            pending,
+            pre_scales,
+            is_m16=False,
+        )
 
-    col0 = group64 * i32(tiled.ROWS) + wave * i32(tiled.TILE) + quad * i32(4)
-    for t in fx.range_constexpr(2):
-        j_tok = i32(t * tiled.TILE) + j
-        base_off = toks[t] * i32(hidden) + col0
-        out0 = [wts[t] * acc0s[t][e] for e in range(4)]
-        if j_tok < n_live:
-            for e in fx.range_constexpr(4):
-                bufs.moe_down_part.atomic_add(base_off + i32(e), out0[e])
+
+@flyc.jit
+def _call_up_unit_mt2_wide(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    cold_weights: Mxfp4BurstReader,
+    hot_weights: Mxfp4BurstReader,
+    e_loc,
+    start,
+    n,
+    group64,
+    up_depth: int,
+    item_idx,
+    row_groups64: int,
+    tag,
+    use_iod_ready: bool,
+    tok_base: int,
+    is_hot,
+):
+    if is_hot != i32(0):
+        _up_unit_mt2_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            hot_weights,
+            hot_weights.matrix(e_loc),
+            start,
+            n,
+            group64,
+            up_depth,
+            item_idx=item_idx,
+            row_groups64=row_groups64,
+            tag=tag,
+            use_iod_ready=use_iod_ready,
+            tok_base=tok_base,
+        )
+    else:
+        _up_unit_mt2_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            cold_weights,
+            cold_weights.matrix(e_loc),
+            start,
+            n,
+            group64,
+            up_depth,
+            item_idx=item_idx,
+            row_groups64=row_groups64,
+            tag=tag,
+            use_iod_ready=use_iod_ready,
+            tok_base=tok_base,
+        )
+
+
+@flyc.jit
+def _call_down_item_a8w4_slice_wide(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    page0,
+    page1_sk,
+    cold_weights: Mxfp4BurstReader,
+    hot_weights: Mxfp4BurstReader,
+    e_loc,
+    row,
+    start,
+    n,
+    group,
+    H: int,
+    I: int,
+    k_split,
+    per: int,
+    down_depth: int,
+    tok_base: int,
+    wt_base: int,
+    item_idx,
+    tag,
+    use_iod_ready: bool,
+    prefetch_w2: bool,
+    is_hot,
+):
+    if is_hot != i32(0):
+        _down_item_a8w4_slice_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            page0,
+            page1_sk,
+            hot_weights,
+            hot_weights.matrix(e_loc),
+            row,
+            start,
+            n,
+            group,
+            H,
+            I,
+            k_split,
+            per,
+            down_depth,
+            tok_base,
+            wt_base,
+            item_idx,
+            tag,
+            use_iod_ready,
+            prefetch_w2,
+        )
+    else:
+        _down_item_a8w4_slice_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            page0,
+            page1_sk,
+            cold_weights,
+            cold_weights.matrix(e_loc),
+            row,
+            start,
+            n,
+            group,
+            H,
+            I,
+            k_split,
+            per,
+            down_depth,
+            tok_base,
+            wt_base,
+            item_idx,
+            tag,
+            use_iod_ready,
+            prefetch_w2,
+        )
+
+
+@flyc.jit
+def _call_down_item_mt2_wide(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    page0,
+    page1,
+    cold_weights: Mxfp4BurstReader,
+    hot_weights: Mxfp4BurstReader,
+    e_loc,
+    row0,
+    row1,
+    start,
+    n,
+    group128,
+    H: int,
+    I: int,
+    down_depth: int,
+    tok_base: int,
+    wt_base: int,
+    is_hot,
+    item_idx=None,
+    tag=None,
+    use_iod_ready: bool = False,
+    prefetch_w2: bool = True,
+    m0=None,
+):
+    if is_hot != i32(0):
+        _down_item_mt2_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            page0,
+            page1,
+            hot_weights,
+            hot_weights.matrix(e_loc),
+            row0,
+            row1,
+            start,
+            n,
+            group128,
+            H,
+            I,
+            down_depth,
+            tok_base,
+            wt_base,
+            item_idx=item_idx,
+            tag=tag,
+            use_iod_ready=use_iod_ready,
+            prefetch_w2=prefetch_w2,
+            m0=m0,
+        )
+    else:
+        _down_item_mt2_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            page0,
+            page1,
+            cold_weights,
+            cold_weights.matrix(e_loc),
+            row0,
+            row1,
+            start,
+            n,
+            group128,
+            H,
+            I,
+            down_depth,
+            tok_base,
+            wt_base,
+            item_idx=item_idx,
+            tag=tag,
+            use_iod_ready=use_iod_ready,
+            prefetch_w2=prefetch_w2,
+            m0=m0,
+        )
 
 
 @flyc.jit
@@ -5863,260 +9116,341 @@ def _run_fused_fp4_wide(
     peer,
     codec: exchange.LineCodec,
     two_shot_gpr: int = 0,
+    *,
+    up_hot_weights: Mxfp4BurstReader | None = None,
+    dn_hot_weights: Mxfp4BurstReader | None = None,
 ):
-    """Fused ``mt2_up -> mt2_down`` for ``rows > 32``: 32-token items, XCD-contiguous run placement
-    with ``CachePolicy.CACHED``, per-item handover, and expert-major FP32 scatter-accumulate."""
+    """Fused ``mt2_up -> mt2_down`` for ``rows > 32``: 32-token items, selective NT/CACHED weights,
+    per-item handover, and FP32 scatter-accumulate."""
     work_base, items_base, tok_base, wt_base = _route_offsets(B, K, E_loc)
     num_items = _rfl_i32(bufs.moe_route.load(i32(work_base)))
+    up_hot_w = up_weights if up_hot_weights is None else up_hot_weights
+    dn_hot_w = dn_weights if dn_hot_weights is None else dn_hot_weights
     if num_items == i32(0):
         _zero_down_output(
             ctx, bufs, dn_wid, B, H, peer, codec, two_shot_gpr=two_shot_gpr
         )
     else:
-        row_groups64 = I // tiled.ROWS
-        total_up_units = num_items * i32(row_groups64)
-        lo_up, hi_up = _wide_unit_bounds(wid, ctx.workers, total_up_units)
-        for unit in range(lo_up, hi_up, i32(1)):
-            group64 = _rfl_i32(unit // num_items)
-            item_idx = _rfl_i32(unit % num_items)
-            e_loc, start, n = _item_hbm(bufs, items_base, item_idx)
-            _up_unit_mt2_wide(
-                ctx,
-                rt,
-                pages,
-                bufs,
-                up_weights,
-                up_weights.matrix(e_loc),
-                start,
-                n,
-                group64,
-                up_depth,
-                item_idx=item_idx,
-                row_groups64=row_groups64,
-                tag=tag,
-                use_iod_ready=use_iod_ready,
-                tok_base=tok_base,
+        _run_fused_fp4_wide_active(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            up_weights,
+            dn_weights,
+            up_hot_w,
+            dn_hot_w,
+            wid,
+            dn_wid,
+            tid,
+            wave,
+            lane,
+            j,
+            B,
+            H,
+            I,
+            up_depth,
+            down_depth,
+            tag,
+            use_iod_ready,
+            prefetch_w2,
+            peer,
+            codec,
+            two_shot_gpr,
+            items_base,
+            tok_base,
+            wt_base,
+            num_items,
+        )
+
+
+@flyc.jit
+def _run_fused_fp4_wide_active(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    up_weights: Mxfp4BurstReader,
+    dn_weights: Mxfp4BurstReader,
+    up_hot_w: Mxfp4BurstReader,
+    dn_hot_w: Mxfp4BurstReader,
+    wid,
+    dn_wid,
+    tid,
+    wave,
+    lane,
+    j,
+    B: int,
+    H: int,
+    I: int,
+    up_depth: int,
+    down_depth: int,
+    tag,
+    use_iod_ready: bool,
+    prefetch_w2: bool,
+    peer,
+    codec: exchange.LineCodec,
+    two_shot_gpr: int,
+    items_base: int,
+    tok_base: int,
+    wt_base: int,
+    num_items,
+):
+    row_groups64 = I // tiled.ROWS
+    total_up_units = num_items * i32(row_groups64)
+    lo_up, hi_up = _wide_unit_bounds(wid, ctx.workers, total_up_units)
+    for unit in range(lo_up, hi_up, i32(1)):
+        group64 = _rfl_i32(unit // num_items)
+        item_idx = _rfl_i32(unit % num_items)
+        e_loc, start, n, is_hot = _item_hbm_with_hot(
+            bufs, items_base, num_items, item_idx
+        )
+        _call_up_unit_mt2_wide(
+            ctx,
+            rt,
+            pages,
+            bufs,
+            up_weights,
+            up_hot_w,
+            e_loc,
+            start,
+            n,
+            group64,
+            up_depth,
+            item_idx,
+            row_groups64,
+            tag,
+            use_iod_ready,
+            tok_base,
+            is_hot,
+        )
+
+    has_down_part = hasattr(bufs, "moe_down_part") and hasattr(bufs, "moe_down_cnt")
+    down_splits = getattr(rt, "ink_down_k_splits", 1) if has_down_part else 1
+    groups_128 = H // DOWN_ROWS_128
+    groups_64 = H // tiled.ROWS
+    chunks_i = -(-I // tiled.CHUNK)
+
+    if fx.const_expr(has_down_part):
+        page0 = pages.moe_xs
+        use_split_k = down_splits > 1 and (I % (down_splits * 256) == 0)
+        if use_split_k & (num_items * i32(groups_128) < i32(180)):
+            per = chunks_i // down_splits
+            slice_c_sk = min(WIDE_M32_SLICE_CHUNKS, per)
+            buf_sk_bf16 = (
+                gather_bytes_rows(x8_cf_row_vecs(slice_c_sk) * 16, WIDE_EXPERT_TOKENS)
+                // 2
             )
-
-        has_down_part = hasattr(bufs, "moe_down_part") and hasattr(bufs, "moe_down_cnt")
-        down_splits = getattr(rt, "ink_down_k_splits", 1) if has_down_part else 1
-        groups_128 = H // DOWN_ROWS_128
-        groups_64 = H // tiled.ROWS
-        chunks_i = -(-I // tiled.CHUNK)
-
-        if fx.const_expr(has_down_part):
-            use_split_k = down_splits > 1 and (I % (down_splits * 256) == 0)
-            if use_split_k & (num_items * i32(groups_128) < i32(180)):
-                per = chunks_i // down_splits
-                slice_c_sk = min(WIDE_SLICE_CHUNKS, per)
-                buf_sk_bf16 = (
-                    gather_bytes_rows(
-                        x8_cf_row_vecs(slice_c_sk) * 16, WIDE_EXPERT_TOKENS
-                    )
-                    // 2
+            page1_sk = _shift_wide_page(pages.moe_xs, buf_sk_bf16)
+            total_units_sk = num_items * i32(groups_64 * down_splits)
+            lo_dn_sk, hi_dn_sk = _wide_unit_bounds(dn_wid, ctx.workers, total_units_sk)
+            g_stride_sk = num_items * i32(down_splits)
+            expected_arrivals_sk = g_stride_sk
+            local_cnt_sk = i32(0)
+            for unit in range(lo_dn_sk, hi_dn_sk, i32(1)):
+                group = _rfl_i32(unit // g_stride_sk)
+                rem = _rfl_i32(unit % g_stride_sk)
+                k_split = _rfl_i32(rem // num_items)
+                item_idx = _rfl_i32(rem % num_items)
+                row = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + j
+                e_loc, start, n, is_hot = _item_hbm_with_hot(
+                    bufs, items_base, num_items, item_idx
                 )
-                page0 = pages.moe_xs
-                page1_sk = _shift_wide_page(pages.moe_xs, buf_sk_bf16)
-                total_units = num_items * i32(groups_64 * down_splits)
-                lo_dn, hi_dn = _wide_unit_bounds(dn_wid, ctx.workers, total_units)
-                g_stride = num_items * i32(down_splits)
-                expected_arrivals = g_stride
-                local_cnt = i32(0)
-                for unit in range(lo_dn, hi_dn, i32(1)):
-                    group = _rfl_i32(unit // g_stride)
-                    rem = _rfl_i32(unit % g_stride)
-                    k_split = _rfl_i32(rem // num_items)
-                    item_idx = _rfl_i32(rem % num_items)
-                    row = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + j
-                    e_loc, start, n = _item_hbm(bufs, items_base, item_idx)
-                    _down_item_a8w4_slice_wide(
+                _call_down_item_a8w4_slice_wide(
+                    ctx,
+                    rt,
+                    pages,
+                    bufs,
+                    page0,
+                    page1_sk,
+                    dn_weights,
+                    dn_hot_w,
+                    e_loc,
+                    row,
+                    start,
+                    n,
+                    group,
+                    H,
+                    I,
+                    k_split,
+                    per,
+                    down_depth,
+                    tok_base,
+                    wt_base,
+                    item_idx,
+                    tag,
+                    use_iod_ready,
+                    prefetch_w2,
+                    is_hot,
+                )
+                local_cnt_sk = local_cnt_sk + i32(1)
+                end_of_group = _rfl_i32(
+                    (
+                        (unit + i32(1) == hi_dn_sk)
+                        | ((unit + i32(1)) // g_stride_sk != group)
+                    ).select(i32(1), i32(0))
+                )
+                if end_of_group != i32(0):
+                    _arrive_and_finalize_down_group(
                         ctx,
-                        rt,
                         pages,
                         bufs,
-                        page0,
-                        page1_sk,
-                        dn_weights,
-                        dn_weights.matrix(e_loc),
-                        row,
-                        start,
-                        n,
                         group,
+                        local_cnt_sk,
+                        expected_arrivals_sk,
+                        B,
                         H,
-                        I,
-                        k_split,
-                        per,
-                        down_depth,
-                        tok_base,
-                        wt_base,
-                        item_idx,
-                        tag,
-                        use_iod_ready,
-                        prefetch_w2,
+                        peer,
+                        codec,
+                        tiled.ROWS,
+                        two_shot_gpr=two_shot_gpr,
                     )
-                    local_cnt = local_cnt + i32(1)
-                    end_of_group = _rfl_i32(
-                        (
-                            (unit + i32(1) == hi_dn)
-                            | ((unit + i32(1)) // g_stride != group)
-                        ).select(i32(1), i32(0))
-                    )
-                    if end_of_group != i32(0):
-                        _arrive_and_finalize_down_group(
-                            ctx,
-                            pages,
-                            bufs,
-                            group,
-                            local_cnt,
-                            expected_arrivals,
-                            B,
-                            H,
-                            peer,
-                            codec,
-                            tiled.ROWS,
-                            two_shot_gpr=two_shot_gpr,
-                        )
-                        local_cnt = i32(0)
-                    else:
-                        fx.barrier()
-            else:
-                slice_c_dn = min(WIDE_SLICE_CHUNKS, chunks_i)
-                buf_bf16 = (
-                    gather_bytes_rows(
-                        x8_cf_row_vecs(slice_c_dn) * 16, WIDE_EXPERT_TOKENS
-                    )
-                    // 2
+                    local_cnt_sk = i32(0)
+                else:
+                    fx.barrier()
+        else:
+            slice_c_dn_full = min(WIDE_M32_SLICE_CHUNKS, chunks_i)
+            buf_bf16_full = (
+                gather_bytes_rows(
+                    x8_cf_row_vecs(slice_c_dn_full) * 16, WIDE_EXPERT_TOKENS
                 )
-                page0 = pages.moe_xs
-                page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
-                total_units = num_items * i32(groups_128)
-                lo_dn, hi_dn = _wide_unit_bounds(dn_wid, ctx.workers, total_units)
-                expected_arrivals = num_items
-                local_cnt = i32(0)
-                for unit in range(lo_dn, hi_dn, i32(1)):
-                    group128 = _rfl_i32(unit // num_items)
-                    item_idx = _rfl_i32(unit % num_items)
-                    first0 = group128 * i32(DOWN_ROWS_128) + wave * i32(32)
-                    row0 = first0 + j
-                    row1 = first0 + i32(16) + j
-                    e_loc, start, n = _item_hbm(bufs, items_base, item_idx)
-                    _down_item_mt2_wide(
+                // 2
+            )
+            page1_full = _shift_wide_page(pages.moe_xs, buf_bf16_full)
+            total_units_full = num_items * i32(groups_128)
+            lo_dn, hi_dn = _wide_unit_bounds(dn_wid, ctx.workers, total_units_full)
+            expected_arrivals_full = num_items
+            local_cnt = i32(0)
+            for unit in range(lo_dn, hi_dn, i32(1)):
+                group128 = _rfl_i32(unit // num_items)
+                item_idx = _rfl_i32(unit % num_items)
+                first0 = group128 * i32(DOWN_ROWS_128) + wave * i32(32)
+                row0 = first0 + j
+                row1 = first0 + i32(16) + j
+                e_loc, start, n, is_hot = _item_hbm_with_hot(
+                    bufs, items_base, num_items, item_idx
+                )
+                _call_down_item_mt2_wide(
+                    ctx,
+                    rt,
+                    pages,
+                    bufs,
+                    page0,
+                    page1_full,
+                    dn_weights,
+                    dn_hot_w,
+                    e_loc,
+                    row0,
+                    row1,
+                    start,
+                    n,
+                    group128,
+                    H,
+                    I,
+                    down_depth,
+                    tok_base,
+                    wt_base,
+                    is_hot,
+                    item_idx=item_idx,
+                    tag=tag,
+                    use_iod_ready=use_iod_ready,
+                    prefetch_w2=prefetch_w2,
+                )
+                local_cnt = local_cnt + i32(1)
+                end_of_group = _rfl_i32(
+                    (
+                        (unit + i32(1) == hi_dn)
+                        | ((unit + i32(1)) // num_items != group128)
+                    ).select(i32(1), i32(0))
+                )
+                if end_of_group != i32(0):
+                    _arrive_and_finalize_down_group(
+                        ctx,
+                        pages,
+                        bufs,
+                        group128,
+                        local_cnt,
+                        expected_arrivals_full,
+                        B,
+                        H,
+                        peer,
+                        codec,
+                        DOWN_ROWS_128,
+                        two_shot_gpr=two_shot_gpr,
+                    )
+                    local_cnt = i32(0)
+                else:
+                    fx.barrier()
+    else:
+        # Tiny-shape fallback when down_k_splits == 1 (moe_down_part / moe_down_cnt absent in model.py).
+        m_chunks = -(-B // WIDE_BATCH_TILE)
+        slice_c_dn_tiny = min(WIDE_SLICE_CHUNKS, chunks_i)
+        buf_bf16_tiny = mem.gather_bytes(x8_cf_row_vecs(slice_c_dn_tiny) * 16) // 2
+        page0_tiny = pages.moe_xs
+        page1_tiny = _shift_wide_page(pages.moe_xs, buf_bf16_tiny)
+        total_units_tiny = m_chunks * groups_128
+        for unit in range(dn_wid, i32(total_units_tiny), ctx.workers):
+            m_chunk = _rfl_i32(unit // i32(groups_128))
+            group128 = _rfl_i32(unit % i32(groups_128))
+            m0 = _rfl_i32(m_chunk * i32(WIDE_BATCH_TILE))
+            first0 = group128 * i32(DOWN_ROWS_128) + wave * i32(32)
+            row0 = first0 + j
+            row1 = first0 + i32(16) + j
+            had_item = i32(0)
+            for item_idx in range(i32(0), num_items, i32(1)):
+                e_loc, start, n, is_hot = _item_hbm_with_hot(
+                    bufs, items_base, num_items, item_idx
+                )
+                first_j, sub_n = _item_subslice_for_m0(
+                    bufs, tok_base, start, n, m0, lane
+                )
+                if sub_n > i32(0):
+                    if had_item == i32(0):
+                        for idx in range(
+                            tid, i32(WIDE_BATCH_TILE * DOWN_ROWS_128), i32(THREADS)
+                        ):
+                            pages.moe_down_acc[idx] = f32(0.0)
+                        fx.barrier()
+                        had_item = i32(1)
+                    _wait_exp_ready(ctx, rt, pages, bufs, item_idx, tag, use_iod_ready)
+                    _call_down_item_mt2_wide(
                         ctx,
                         rt,
                         pages,
                         bufs,
-                        page0,
-                        page1,
+                        page0_tiny,
+                        page1_tiny,
                         dn_weights,
-                        dn_weights.matrix(e_loc),
+                        dn_hot_w,
+                        e_loc,
                         row0,
                         row1,
-                        start,
-                        n,
+                        start + first_j,
+                        sub_n,
                         group128,
                         H,
                         I,
                         down_depth,
                         tok_base,
                         wt_base,
-                        item_idx=item_idx,
-                        tag=tag,
-                        use_iod_ready=use_iod_ready,
-                        prefetch_w2=prefetch_w2,
+                        is_hot,
+                        m0=m0,
                     )
-                    local_cnt = local_cnt + i32(1)
-                    end_of_group = _rfl_i32(
-                        (
-                            (unit + i32(1) == hi_dn)
-                            | ((unit + i32(1)) // num_items != group128)
-                        ).select(i32(1), i32(0))
-                    )
-                    if end_of_group != i32(0):
-                        _arrive_and_finalize_down_group(
-                            ctx,
-                            pages,
-                            bufs,
-                            group128,
-                            local_cnt,
-                            expected_arrivals,
-                            B,
-                            H,
-                            peer,
-                            codec,
-                            DOWN_ROWS_128,
-                            two_shot_gpr=two_shot_gpr,
-                        )
-                        local_cnt = i32(0)
-                    else:
-                        fx.barrier()
-        else:
-            # Tiny-shape fallback when down_k_splits == 1 (moe_down_part / moe_down_cnt absent in model.py).
-            m_chunks = -(-B // WIDE_BATCH_TILE)
-            slice_c_dn = min(WIDE_SLICE_CHUNKS, chunks_i)
-            buf_bf16 = mem.gather_bytes(x8_cf_row_vecs(slice_c_dn) * 16) // 2
-            page0 = pages.moe_xs
-            page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
-            total_units = m_chunks * groups_128
-            for unit in range(dn_wid, i32(total_units), ctx.workers):
-                m_chunk = _rfl_i32(unit // i32(groups_128))
-                group128 = _rfl_i32(unit % i32(groups_128))
-                m0 = _rfl_i32(m_chunk * i32(WIDE_BATCH_TILE))
-                first0 = group128 * i32(DOWN_ROWS_128) + wave * i32(32)
-                row0 = first0 + j
-                row1 = first0 + i32(16) + j
-                had_item = i32(0)
-                for item_idx in range(i32(0), num_items, i32(1)):
-                    e_loc, start, n = _item_hbm(bufs, items_base, item_idx)
-                    first_j, sub_n = _item_subslice_for_m0(
-                        bufs, tok_base, start, n, m0, lane
-                    )
-                    if sub_n > i32(0):
-                        if had_item == i32(0):
-                            for idx in range(
-                                tid, i32(WIDE_BATCH_TILE * DOWN_ROWS_128), i32(THREADS)
-                            ):
-                                pages.moe_down_acc[idx] = f32(0.0)
-                            fx.barrier()
-                            had_item = i32(1)
-                        _wait_exp_ready(
-                            ctx, rt, pages, bufs, item_idx, tag, use_iod_ready
-                        )
-                        _down_item_mt2_wide(
-                            ctx,
-                            rt,
-                            pages,
-                            bufs,
-                            page0,
-                            page1,
-                            dn_weights,
-                            dn_weights.matrix(e_loc),
-                            row0,
-                            row1,
-                            start + first_j,
-                            sub_n,
-                            group128,
-                            H,
-                            I,
-                            down_depth,
-                            tok_base,
-                            wt_base,
-                            m0=m0,
-                        )
-                _down_store_single_wide(
-                    ctx,
-                    pages,
-                    bufs,
-                    m_chunk,
-                    m0,
-                    group128,
-                    B,
-                    H,
-                    peer,
-                    codec,
-                    had_item,
-                    cols=DOWN_ROWS_128,
-                    two_shot_gpr=two_shot_gpr,
-                )
+            _down_store_single_wide(
+                ctx,
+                pages,
+                bufs,
+                m_chunk,
+                m0,
+                group128,
+                B,
+                H,
+                peer,
+                codec,
+                had_item,
+                cols=DOWN_ROWS_128,
+                two_shot_gpr=two_shot_gpr,
+            )
 
 
 @flyc.jit
@@ -6161,18 +9495,11 @@ def run_moe_up_down_fused_fp4(
                 ctx, rt, pages.control, iod.INK_IOD_ROUTE_READY_BASE, 4, i32(0), tag1
             )
 
-    w_policy = mem.CachePolicy.CACHED if B > WIDE_BATCH_TILE else mem.CachePolicy.NT
     w13 = ink_engine.weight(rt, WeightKind.MOE_W13, site.position)
     w13s = ink_engine.weight(rt, WeightKind.MOE_W13_SCALE, site.position)
-    up_weights = Mxfp4BurstReader(
-        w13, w13s, 2 * I, H, data_policy=w_policy, scale_policy=w_policy, gate_up=pad
-    )
     w2 = ink_engine.weight(rt, WeightKind.MOE_W2, site.position)
     w2s = ink_engine.weight(rt, WeightKind.MOE_W2_SCALE, site.position)
     cols = -(-I // tiled.CHUNK) * tiled.CHUNK
-    dn_weights = Mxfp4BurstReader(
-        w2, w2s, H, cols, data_policy=w_policy, scale_policy=w_policy
-    )
 
     wid = _rfl_i32(
         ctx.worker if B > WIDE_BATCH_TILE else getattr(ctx, "xcd_worker", ctx.worker)
@@ -6185,13 +9512,47 @@ def run_moe_up_down_fused_fp4(
     j = lane % i32(tiled.TILE)
 
     if fx.const_expr(B > WIDE_BATCH_TILE):
+        up_cold = Mxfp4BurstReader(
+            w13,
+            w13s,
+            2 * I,
+            H,
+            data_policy=mem.CachePolicy.NT,
+            scale_policy=mem.CachePolicy.CACHED,
+            gate_up=pad,
+        )
+        dn_cold = Mxfp4BurstReader(
+            w2,
+            w2s,
+            H,
+            cols,
+            data_policy=mem.CachePolicy.NT,
+            scale_policy=mem.CachePolicy.CACHED,
+        )
+        up_hot = Mxfp4BurstReader(
+            w13,
+            w13s,
+            2 * I,
+            H,
+            data_policy=mem.CachePolicy.CACHED,
+            scale_policy=mem.CachePolicy.CACHED,
+            gate_up=pad,
+        )
+        dn_hot = Mxfp4BurstReader(
+            w2,
+            w2s,
+            H,
+            cols,
+            data_policy=mem.CachePolicy.CACHED,
+            scale_policy=mem.CachePolicy.CACHED,
+        )
         _run_fused_fp4_wide(
             ctx,
             rt,
             pages,
             bufs,
-            up_weights,
-            dn_weights,
+            up_cold,
+            dn_cold,
             wid,
             dn_wid,
             tid,
@@ -6211,8 +9572,18 @@ def run_moe_up_down_fused_fp4(
             peer,
             codec,
             two_shot_gpr=two_shot_gpr,
+            up_hot_weights=up_hot,
+            dn_hot_weights=dn_hot,
         )
         return
+
+    w_policy = mem.CachePolicy.NT
+    up_weights = Mxfp4BurstReader(
+        w13, w13s, 2 * I, H, data_policy=w_policy, scale_policy=w_policy, gate_up=pad
+    )
+    dn_weights = Mxfp4BurstReader(
+        w2, w2s, H, cols, data_policy=w_policy, scale_policy=w_policy
+    )
 
     num_items = _rfl_i32(_build_local_lists(ctx, pages, bufs, B, E_loc, K))
 
@@ -6347,6 +9718,410 @@ def run_moe_up_down_fused_fp4(
             )
 
 
+@flyc.jit
+def _run_fused_fp8_wide(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    up_weights: Mxfp8BurstReader,
+    dn_weights: Mxfp8BurstReader,
+    up_hot_w: Mxfp8BurstReader,
+    dn_hot_w: Mxfp8BurstReader,
+    wid,
+    dn_wid,
+    tid,
+    wave,
+    lane,
+    j,
+    B: int,
+    H: int,
+    I: int,
+    E_loc: int,
+    K: int,
+    up_depth: int,
+    down_depth: int,
+    tag,
+    use_iod_ready: bool,
+    prefetch_w2: bool,
+    peer,
+    codec: exchange.LineCodec,
+    two_shot_gpr: int = 0,
+):
+    """Fused ``mt2_up -> mt2_down`` for wide MXFP8 (``rows > 32``): 32-token items with
+    ``n <= 16`` M=16 fast path, per-expert selective ``NT`` data / ``CACHED`` scale policy,
+    per-item ready handover (IOD or HBM ``moe_exp_ready``), reverse CTA balancing, and
+    expert-major FP32 scatter-accumulate."""
+    work_base, items_base, tok_base, wt_base = _route_offsets(B, K, E_loc)
+    num_items = _rfl_i32(bufs.moe_route.load(i32(work_base)))
+    swz = FP8_WIDE_SWIZZLE_XOR
+    if num_items == i32(0):
+        _zero_down_output(
+            ctx, bufs, dn_wid, B, H, peer, codec, two_shot_gpr=two_shot_gpr
+        )
+    else:
+        row_groups64 = I // tiled.ROWS
+        total_up_units = num_items * i32(row_groups64)
+        lo_up, hi_up = _wide_unit_bounds(wid, ctx.workers, total_up_units)
+        for unit in range(lo_up, hi_up, i32(1)):
+            group64 = _rfl_i32(unit // num_items)
+            item_idx = _rfl_i32(unit % num_items)
+            e_loc, start, n, is_hot = _item_hbm_with_hot(
+                bufs, items_base, num_items, item_idx
+            )
+            _call_up_unit_mt2_fp8_wide(
+                ctx,
+                rt,
+                pages,
+                bufs,
+                up_weights,
+                up_hot_w,
+                e_loc,
+                start,
+                n,
+                group64,
+                up_depth,
+                tok_base,
+                is_hot,
+                item_idx=item_idx,
+                row_groups64=row_groups64,
+                tag=tag,
+                use_iod_ready=use_iod_ready,
+            )
+
+        has_down_part = hasattr(bufs, "moe_down_part") and hasattr(bufs, "moe_down_cnt")
+        down_splits = getattr(rt, "ink_down_k_splits", 1) if has_down_part else 1
+        groups_128 = H // DOWN_ROWS_128
+        groups_64 = H // tiled.ROWS
+        chunks_i = -(-I // tiled.CHUNK)
+
+        if fx.const_expr(has_down_part):
+            use_split_k = down_splits > 1 and (I % (down_splits * 256) == 0)
+            if use_split_k & (num_items * i32(groups_128) < i32(180)):
+                per = chunks_i // down_splits
+                slice_c_sk = min(WIDE_SLICE_CHUNKS, per)
+                buf_sk_bf16 = (
+                    gather_bytes_rows(
+                        _x8_stage_vecs(slice_c_sk, conflict_free=True, swizzle_xor=swz)
+                        * 16,
+                        WIDE_EXPERT_TOKENS,
+                    )
+                    // 2
+                )
+                page0 = pages.moe_xs
+                page1_sk = _shift_wide_page(pages.moe_xs, buf_sk_bf16)
+                total_units = num_items * i32(groups_64 * down_splits)
+                lo_dn, hi_dn = _wide_unit_bounds(dn_wid, ctx.workers, total_units)
+                g_stride = num_items * i32(down_splits)
+                expected_arrivals = g_stride
+                local_cnt = i32(0)
+                for unit in range(lo_dn, hi_dn, i32(1)):
+                    group = _rfl_i32(unit // g_stride)
+                    rem = _rfl_i32(unit % g_stride)
+                    k_split = _rfl_i32(rem // num_items)
+                    item_idx = _rfl_i32(rem % num_items)
+                    row = group * i32(tiled.ROWS) + wave * i32(tiled.TILE) + j
+                    e_loc, start, n, is_hot = _item_hbm_with_hot(
+                        bufs, items_base, num_items, item_idx
+                    )
+                    _call_down_item_a8w8_mt1_wide(
+                        ctx,
+                        rt,
+                        pages,
+                        bufs,
+                        page0,
+                        page1_sk,
+                        dn_weights,
+                        dn_hot_w,
+                        e_loc,
+                        row,
+                        start,
+                        n,
+                        H,
+                        I,
+                        group,
+                        tok_base,
+                        wt_base,
+                        is_hot,
+                        k_split=k_split,
+                        per=per,
+                        down_depth=down_depth,
+                        item_idx=item_idx,
+                        tag=tag,
+                        use_iod_ready=use_iod_ready,
+                        prefetch_w2=prefetch_w2,
+                    )
+                    local_cnt = local_cnt + i32(1)
+                    end_of_group = _rfl_i32(
+                        (
+                            (unit + i32(1) == hi_dn)
+                            | ((unit + i32(1)) // g_stride != group)
+                        ).select(i32(1), i32(0))
+                    )
+                    if end_of_group != i32(0):
+                        _arrive_and_finalize_down_group(
+                            ctx,
+                            pages,
+                            bufs,
+                            group,
+                            local_cnt,
+                            expected_arrivals,
+                            B,
+                            H,
+                            peer,
+                            codec,
+                            tiled.ROWS,
+                            two_shot_gpr=two_shot_gpr,
+                        )
+                        local_cnt = i32(0)
+                    else:
+                        fx.barrier()
+            else:
+                slice_c_dn = min(WIDE_SLICE_CHUNKS, chunks_i)
+                buf_bf16 = (
+                    gather_bytes_rows(
+                        _x8_stage_vecs(slice_c_dn, conflict_free=True, swizzle_xor=swz)
+                        * 16,
+                        WIDE_EXPERT_TOKENS,
+                    )
+                    // 2
+                )
+                page0 = pages.moe_xs
+                page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
+                total_units = num_items * i32(groups_128)
+                lo_dn, hi_dn = _wide_unit_bounds(dn_wid, ctx.workers, total_units)
+                expected_arrivals = num_items
+                local_cnt = i32(0)
+                for unit in range(lo_dn, hi_dn, i32(1)):
+                    group128 = _rfl_i32(unit // num_items)
+                    item_idx = _rfl_i32(unit % num_items)
+                    first0 = group128 * i32(DOWN_ROWS_128) + wave * i32(32)
+                    row0 = first0 + j
+                    row1 = first0 + i32(16) + j
+                    e_loc, start, n, is_hot = _item_hbm_with_hot(
+                        bufs, items_base, num_items, item_idx
+                    )
+                    _call_down_item_mt2_fp8_wide(
+                        ctx,
+                        rt,
+                        pages,
+                        bufs,
+                        page0,
+                        page1,
+                        dn_weights,
+                        dn_hot_w,
+                        e_loc,
+                        row0,
+                        row1,
+                        start,
+                        n,
+                        group128,
+                        H,
+                        I,
+                        down_depth,
+                        tok_base,
+                        wt_base,
+                        is_hot,
+                        item_idx=item_idx,
+                        tag=tag,
+                        use_iod_ready=use_iod_ready,
+                        prefetch_w2=prefetch_w2,
+                    )
+                    local_cnt = local_cnt + i32(1)
+                    end_of_group = _rfl_i32(
+                        (
+                            (unit + i32(1) == hi_dn)
+                            | ((unit + i32(1)) // num_items != group128)
+                        ).select(i32(1), i32(0))
+                    )
+                    if end_of_group != i32(0):
+                        _arrive_and_finalize_down_group(
+                            ctx,
+                            pages,
+                            bufs,
+                            group128,
+                            local_cnt,
+                            expected_arrivals,
+                            B,
+                            H,
+                            peer,
+                            codec,
+                            DOWN_ROWS_128,
+                            two_shot_gpr=two_shot_gpr,
+                        )
+                        local_cnt = i32(0)
+                    else:
+                        fx.barrier()
+        else:
+            m_chunks = -(-B // WIDE_BATCH_TILE)
+            slice_c_dn = min(WIDE_SLICE_CHUNKS, chunks_i)
+            buf_bf16 = (
+                mem.gather_bytes(
+                    _x8_stage_vecs(slice_c_dn, conflict_free=True, swizzle_xor=swz) * 16
+                )
+                // 2
+            )
+            page0 = pages.moe_xs
+            page1 = _shift_wide_page(pages.moe_xs, buf_bf16)
+            total_units = m_chunks * groups_128
+            for unit in range(dn_wid, i32(total_units), ctx.workers):
+                m_chunk = _rfl_i32(unit // i32(groups_128))
+                group128 = _rfl_i32(unit % i32(groups_128))
+                m0 = _rfl_i32(m_chunk * i32(WIDE_BATCH_TILE))
+                first0 = group128 * i32(DOWN_ROWS_128) + wave * i32(32)
+                row0 = first0 + j
+                row1 = first0 + i32(16) + j
+                had_item = i32(0)
+                for item_idx in range(i32(0), num_items, i32(1)):
+                    e_loc, start, n, is_hot = _item_hbm_with_hot(
+                        bufs, items_base, num_items, item_idx
+                    )
+                    first_j, sub_n = _item_subslice_for_m0(
+                        bufs, tok_base, start, n, m0, lane
+                    )
+                    if sub_n > i32(0):
+                        if had_item == i32(0):
+                            for idx in range(
+                                tid, i32(WIDE_BATCH_TILE * DOWN_ROWS_128), i32(THREADS)
+                            ):
+                                pages.moe_down_acc[idx] = f32(0.0)
+                            fx.barrier()
+                            had_item = i32(1)
+                        _wait_exp_ready(
+                            ctx, rt, pages, bufs, item_idx, tag, use_iod_ready
+                        )
+                        _call_down_item_mt2_fp8_wide(
+                            ctx,
+                            rt,
+                            pages,
+                            bufs,
+                            page0,
+                            page1,
+                            dn_weights,
+                            dn_hot_w,
+                            e_loc,
+                            row0,
+                            row1,
+                            start + first_j,
+                            sub_n,
+                            group128,
+                            H,
+                            I,
+                            down_depth,
+                            tok_base,
+                            wt_base,
+                            is_hot,
+                            m0=m0,
+                        )
+                _down_store_single_wide(
+                    ctx,
+                    pages,
+                    bufs,
+                    m_chunk,
+                    m0,
+                    group128,
+                    B,
+                    H,
+                    peer,
+                    codec,
+                    had_item,
+                    cols=DOWN_ROWS_128,
+                    two_shot_gpr=two_shot_gpr,
+                )
+
+
+@flyc.jit
+def run_moe_up_down_fused_fp8(
+    ctx,
+    rt,
+    pages,
+    bufs,
+    *,
+    site,
+    step,
+    peer=None,
+    codec: exchange.LineCodec = exchange.LineCodec.BF16,
+    wait_route_iod: bool = False,
+    up_depth: int = MT2_FP8_UP_DEPTH,
+    down_depth: int = MT2_FP8_DOWN_DEPTH,
+    prefetch_w2: bool = True,
+    balance_cta: bool = True,
+    two_shot_gpr: int = 0,
+):
+    """Single-phase fused ``mt2_up -> mt2_down`` for wide MXFP8 (``rows > 32``,
+    ``H % 128 == 0``, ``I % 64 == 0``): 0 ``Sync.GRID``, per-item ready handover
+    (``IodFlags`` or HBM ``moe_exp_ready``), ``w2`` prefetch, ``n <= 16`` M=16 fast path,
+    per-expert selective ``NT`` data / ``CACHED`` scale policy, and reverse CTA balancing."""
+    B = rt.ink_rows
+    H = rt.ink_hidden
+    I = rt.ink_inter
+    if fx.const_expr(
+        not (B > WIDE_BATCH_TILE and H % DOWN_ROWS_128 == 0 and I % tiled.ROWS == 0)
+    ):
+        raise ValueError(
+            f"run_moe_up_down_fused_fp8 requires B > {WIDE_BATCH_TILE}, H % 128 == 0, I % 64 == 0; got B={B}, H={H}, I={I}"
+        )
+    E_loc = rt.ink_local_experts
+    K = rt.ink_top_k
+    use_iod_ready = use_iod_exp_ready(E_loc, B, K)
+    tag = iod.iod_step_pos_tag(step, site, sub_id=2)
+
+    if fx.const_expr(wait_route_iod and rtm.IOD_SYNC):
+        tag1 = iod.iod_step_pos_tag(step, site, sub_id=1)
+        iod.poll_iod_one(
+            ctx, rt, pages.control, iod.INK_IOD_ROUTE_READY_BASE, 4, i32(0), tag1
+        )
+
+    up_weights = _make_up_fp8_reader(
+        rt, site, policy=mem.CachePolicy.NT, scale_policy=mem.CachePolicy.CACHED
+    )
+    up_hot_w = _make_up_fp8_reader(
+        rt, site, policy=mem.CachePolicy.CACHED, scale_policy=mem.CachePolicy.CACHED
+    )
+    dn_weights = _make_down_fp8_reader(
+        rt, site, policy=mem.CachePolicy.NT, scale_policy=mem.CachePolicy.CACHED
+    )
+    dn_hot_w = _make_down_fp8_reader(
+        rt, site, policy=mem.CachePolicy.CACHED, scale_policy=mem.CachePolicy.CACHED
+    )
+    wid = _rfl_i32(ctx.worker)
+    dn_wid = (
+        _rfl_i32((ctx.workers - i32(1)) - wid) if fx.const_expr(balance_cta) else wid
+    )
+    tid = ctx.tid
+    wave, lane = tid // i32(LANES), tid % i32(LANES)
+    j = lane % i32(tiled.TILE)
+    _run_fused_fp8_wide(
+        ctx,
+        rt,
+        pages,
+        bufs,
+        up_weights,
+        dn_weights,
+        up_hot_w,
+        dn_hot_w,
+        wid,
+        dn_wid,
+        tid,
+        wave,
+        lane,
+        j,
+        B,
+        H,
+        I,
+        E_loc,
+        K,
+        up_depth,
+        down_depth,
+        tag,
+        use_iod_ready,
+        prefetch_w2,
+        peer,
+        codec,
+        two_shot_gpr=two_shot_gpr,
+    )
+
+
 __all__ = [
     "DOWN_DEPTH",
     "DOWN_ROWS_128",
@@ -6364,6 +10139,8 @@ __all__ = [
     "MAX_IOD_ROUTER_UNITS",
     "MAX_ROUTER_UNITS",
     "MT2_DOWN_DEPTH",
+    "MT2_FP8_DOWN_DEPTH",
+    "MT2_FP8_UP_DEPTH",
     "MT2_UP_DEPTH",
     "ROUTER_CNT_STRIDE",
     "ROUTER_GEMV_GROUPS",
@@ -6372,13 +10149,16 @@ __all__ = [
     "WIDE_EXPERT_TOKENS",
     "WIDE_SLICE_CHUNKS",
     "Mxfp4BurstReader",
+    "Mxfp8BurstReader",
     "can_fuse_fp4_moe",
+    "can_fuse_fp8_moe",
     "down_expert_shards",
     "down_k_splits",
     "expert_tokens_for",
     "mask_words",
     "max_local_items",
     "mfma_a8w4",
+    "mfma_a8w8",
     "moe_buffers",
     "moe_constants",
     "moe_pages",
@@ -6394,9 +10174,12 @@ __all__ = [
     "run_moe_down",
     "run_moe_up",
     "run_moe_up_down_fused_fp4",
+    "run_moe_up_down_fused_fp8",
     "use_gemv",
     "use_iod_exp_ready",
     "use_mt2_fp4",
+    "use_mt2_fp8_wide",
+    "wide_router_plan",
     "x8_cf_row_vecs",
     "x8_row_bf16",
     "x8_row_bytes",

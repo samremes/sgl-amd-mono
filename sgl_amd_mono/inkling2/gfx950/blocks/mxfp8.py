@@ -190,6 +190,165 @@ class Mxfp8ShuffledMx(rtm.TraceInvariant):
         return words, fx.Int32(dword) >> shift, mx.FMT_FP8
 
 
+class Mxfp8BurstReader(rtm.TraceInvariant):
+    """AITER ``(16, 16)`` + ``e8m0_shuffle`` MXFP8 weight reader with precomputed row cursors,
+    cache policy control, and shared-scale dual-tile issuance (zero bit-shifts, half scale loads)."""
+
+    def __init__(
+        self,
+        tensor,
+        scale,
+        rows: int,
+        cols: int,
+        *,
+        data_policy: mem.CachePolicy = mem.CachePolicy.CACHED,
+        scale_policy: mem.CachePolicy = mem.CachePolicy.CACHED,
+        gate_up: int = 0,
+    ):
+        stored = 2 * gate_up if gate_up else rows
+        if (
+            stored % 32
+            or cols % 32
+            or (gate_up and (rows % 2 or gate_up < rows // 2 or gate_up % 16))
+        ):
+            raise ValueError(
+                f"shuffled MXFP8 weights need stored rows % 32 == 0 and cols % 32 == 0, got {rows}x{cols}"
+                + (f" stored as gate/up halves of {gate_up}" if gate_up else "")
+            )
+        self.base = mem.base_i64(tensor)
+        self.scale_base = mem.base_i64(scale)
+        self.rows = rows
+        self.cols = cols
+        self.half = rows // 2 if gate_up else 0
+        self.stored = stored
+        self.groups8 = formats.scale_groups(cols)
+        self.scale_bytes = stored * self.groups8
+        self.data_policy = data_policy
+        self.scale_policy = scale_policy
+
+    def matrix(self, index) -> _MxMatrix:
+        return _MxMatrix(
+            self.base + fx.Int64(index) * fx.Int64(self.stored * self.cols),
+            self.scale_base + fx.Int64(index) * fx.Int64(self.scale_bytes),
+        )
+
+    def cursor(self, matrix: _MxMatrix, row, group):
+        r = (row < i32(self.rows)).select(row, i32(self.rows - 1))
+        if self.half:
+            up = r >= i32(self.half)
+            j = up.select(r - i32(self.half), r)
+            r = (j >> i32(4)) * i32(32) + up.select(i32(16), i32(0)) + (j & i32(15))
+        data_base_i32 = (
+            (r >> i32(4)) * i32(tiled.TILE * self.cols)
+            + group * i32(256)
+            + (r & i32(15)) * i32(16)
+        ) >> i32(2)
+        scale_base_i32 = (
+            (r >> i32(5)) * i32(self.groups8 // 8) * i32(64)
+            + group * i32(tiled.TILE)
+            + (r & i32(15))
+        )
+        tile_shift = mem.readfirstlane(i32(((r >> i32(4)) & i32(1)) * i32(8)))
+        return (
+            matrix.data,
+            matrix.scale,
+            data_base_i32,
+            scale_base_i32,
+            tile_shift,
+            group,
+        )
+
+    def load_data(self, cur, k: int | fx.Int32):
+        data_ptr, _, data_base, _, _, group = cur
+        at0 = data_base + (i32(k * 512) if isinstance(k, int) else k * i32(512))
+        if self.cols % tiled.CHUNK == 0:
+            d0 = fx.Vector(mem.load(data_ptr, at0, fx.Int32, 4, self.data_policy))
+            d1 = fx.Vector(
+                mem.load(data_ptr, at0 + i32(256), fx.Int32, 4, self.data_policy)
+            )
+        else:
+            words = self.stored * self.cols // 4
+            k_h0 = (
+                i32(k * tiled.CHUNK) if isinstance(k, int) else k * i32(tiled.CHUNK)
+            ) + group * i32(16)
+            live0 = k_h0 < i32(self.cols)
+            live1 = (k_h0 + i32(64)) < i32(self.cols)
+            d0 = fx.Vector(
+                mem.load(
+                    data_ptr,
+                    live0.select(at0, i32(words)),
+                    fx.Int32,
+                    4,
+                    self.data_policy,
+                    extent=words,
+                )
+            )
+            d1 = fx.Vector(
+                mem.load(
+                    data_ptr,
+                    live1.select(at0 + i32(256), i32(words)),
+                    fx.Int32,
+                    4,
+                    self.data_policy,
+                    extent=words,
+                )
+            )
+        return fx.Vector.from_elements(
+            [d0[w] for w in range(4)] + [d1[w] for w in range(4)], fx.Int32
+        )
+
+    def load_scale_pair(self, cur, pair: int | fx.Int32):
+        _, scale_ptr, _, scale_base, _, _ = cur
+        p_off = i32(pair * 64) if isinstance(pair, int) else pair * i32(64)
+        return fx.Int32(
+            mem.load(scale_ptr, scale_base + p_off, fx.Int32, 1, self.scale_policy)
+        )
+
+    def make_dual_state(self, cur0, cur1, chunks: int, *, shared_scale: bool):
+        """Dual-tile issuer + scale getter for ``pipelined`` (``mtiles=2``)."""
+        if shared_scale:
+            scale_cache: dict[int, fx.Int32] = {}
+
+            def issue(k: int):
+                w0 = self.load_data(cur0, k)
+                w1 = self.load_data(cur1, k)
+                if k % 2 == 0:
+                    scale_cache[k // 2] = self.load_scale_pair(cur0, k // 2)
+                return (w0, w1)
+
+            def get_scales(k: int):
+                s = scale_cache[k // 2]
+                op0 = 2 * (k % 2)
+                return s, op0, s, op0 + 1
+
+            return issue, get_scales
+
+        s0_cache: dict[int, fx.Int32] = {}
+        s1_cache: dict[int, fx.Int32] = {}
+        s0_shift: dict[int, fx.Int32] = {}
+        s1_shift: dict[int, fx.Int32] = {}
+        sh0, sh1 = cur0[4], cur1[4]
+
+        def issue_sep(k: int):
+            w0 = self.load_data(cur0, k)
+            w1 = self.load_data(cur1, k)
+            if k % 2 == 0:
+                p = k // 2
+                s0_cache[p] = self.load_scale_pair(cur0, p)
+                s1_cache[p] = self.load_scale_pair(cur1, p)
+            return (w0, w1)
+
+        def get_scales_sep(k: int):
+            p = k // 2
+            if p not in s0_shift:
+                s0_shift[p] = s0_cache[p].shrui(sh0)
+                s1_shift[p] = s1_cache[p].shrui(sh1)
+            op = 2 * (k % 2)
+            return s0_shift[p], op, s1_shift[p], op
+
+        return issue_sep, get_scales_sep
+
+
 # ---------------------------------------------------------------------------
 # Wave-owned GEMV codec & pipelined reader for AITER (16, 16) shuffled MXFP8/MXFP4
 # ---------------------------------------------------------------------------
@@ -722,6 +881,7 @@ class ShuffledMxGemv(rtm.TraceInvariant):
 
 
 __all__ = [
+    "Mxfp8BurstReader",
     "Mxfp8GemvStack",
     "Mxfp8ShuffledCodec",
     "Mxfp8ShuffledMx",

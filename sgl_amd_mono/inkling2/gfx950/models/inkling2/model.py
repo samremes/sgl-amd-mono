@@ -1601,6 +1601,13 @@ def _island_b_post_fp8(ctx, rt, pages, bufs, *, site, step):
 
 
 @flyc.jit
+def _island_b_post_fp8_fused(ctx, rt, pages, bufs, *, site, step):
+    _island_b_post_impl(
+        ctx, rt, pages, bufs, site=site, step=step, is_mxfp8=True, fuse_fp4_moe=True
+    )
+
+
+@flyc.jit
 def _island_b_fp4(ctx, rt, pages, bufs, *, site, step, prefetched=None):
     _island_b_impl(
         ctx,
@@ -1646,6 +1653,21 @@ def _island_b_fp8(ctx, rt, pages, bufs, *, site, step, prefetched=None):
 
 
 @flyc.jit
+def _island_b_fp8_fused(ctx, rt, pages, bufs, *, site, step, prefetched=None):
+    _island_b_impl(
+        ctx,
+        rt,
+        pages,
+        bufs,
+        site=site,
+        step=step,
+        is_mxfp8=True,
+        fuse_fp4_moe=True,
+        prefetched=prefetched,
+    )
+
+
+@flyc.jit
 def _island_c_fp4_fused(ctx, rt, pages, bufs, *, site, step):
     use_two_shot = bool(rt.ink_tp > 1 and rt.ink_two_shot)
     peer = (
@@ -1677,6 +1699,51 @@ def _island_c_fp4_fused(ctx, rt, pages, bufs, *, site, step):
             )
         fused_bufs = rtm.Handles(**bufs.__dict__, **extra)
     bodies_moe.run_moe_up_down_fused_fp4(
+        ctx,
+        rt,
+        pages,
+        fused_bufs,
+        site=site,
+        step=step,
+        peer=peer,
+        codec=LineCodec(rt.ink_codec),
+        wait_route_iod=True,
+        two_shot_gpr=gpr,
+    )
+
+
+@flyc.jit
+def _island_c_fp8_fused(ctx, rt, pages, bufs, *, site, step):
+    use_two_shot = bool(rt.ink_tp > 1 and rt.ink_two_shot)
+    peer = (
+        (bufs.moe_rs_peer if use_two_shot else bufs.moe_peer) if rt.ink_tp > 1 else None
+    )
+    gpr = rt.ink_two_shot_gpr if use_two_shot else 0
+    fused_bufs = bufs
+    if fx.const_expr((not hasattr(bufs, "moe_x8")) or (not hasattr(bufs, "moe_route"))):
+        extra = {}
+        if fx.const_expr(not hasattr(bufs, "moe_x8")):
+            extra["moe_x8"] = rtm.Accessor(
+                "moe_x8",
+                rt.moe_x8,
+                Scope.DEVICE,
+                DType.BF16,
+                writable=False,
+                base=0,
+                coherent=True,
+            )
+        if fx.const_expr(not hasattr(bufs, "moe_route")):
+            extra["moe_route"] = rtm.Accessor(
+                "moe_route",
+                rt.moe_route,
+                Scope.DEVICE,
+                DType.I32,
+                writable=False,
+                base=0,
+                coherent=True,
+            )
+        fused_bufs = rtm.Handles(**bufs.__dict__, **extra)
+    bodies_moe.run_moe_up_down_fused_fp8(
         ctx,
         rt,
         pages,
@@ -2242,6 +2309,10 @@ def make_tape_spec(
         fuse_fp4_moe = (not is_mxfp8) and bodies_moe.can_fuse_fp4_moe(
             c.hidden_size, c.local_inter_dim, rows
         )
+        fuse_fp8_moe = is_mxfp8 and bodies_moe.can_fuse_fp8_moe(
+            c.hidden_size, c.local_inter_dim, rows
+        )
+        fuse_moe = fuse_fp4_moe or fuse_fp8_moe
         if use_peer and use_two_shot:
             wo_gemv_writes = (wo_out,) if rows <= bodies_attn.GEMV_MAX_BATCH else ()
             phases.append(
@@ -2249,7 +2320,7 @@ def make_tape_spec(
                     "wo_rs_push",
                     _wo_rs_push,
                     pages=(CONTROL, wo_stage, word),
-                    reads=() if fuse_fp4_moe else (attn_o,),
+                    reads=() if fuse_moe else (attn_o,),
                     writes=(attn_rs_peer, gemm_part, gemm_cnt, *wo_gemv_writes),
                     sync_before=Sync.GRID,
                 )
@@ -2265,11 +2336,11 @@ def make_tape_spec(
                 )
             )
             ib_post_body = (
-                _island_b_post_fp8
+                (_island_b_post_fp8_fused if fuse_fp8_moe else _island_b_post_fp8)
                 if is_mxfp8
                 else (_island_b_post_fp4_fused if fuse_fp4_moe else _island_b_post_fp4)
             )
-            if fuse_fp4_moe:
+            if fuse_moe:
                 ib_post_pages = (
                     CONTROL,
                     word,
@@ -2336,11 +2407,11 @@ def make_tape_spec(
             )
         else:
             ib_body = (
-                _island_b_fp8
+                (_island_b_fp8_fused if fuse_fp8_moe else _island_b_fp8)
                 if is_mxfp8
                 else (_island_b_fp4_fused if fuse_fp4_moe else _island_b_fp4)
             )
-            if fuse_fp4_moe:
+            if fuse_moe:
                 ib_pages = (
                     CONTROL,
                     wo_stage,
@@ -2360,7 +2431,7 @@ def make_tape_spec(
                     m_pages["moe_act_lds"],
                     *list_pages,
                 )
-            if fuse_fp4_moe and use_peer:
+            if fuse_moe and use_peer:
                 # Fused island_b -> island_c (Sync.WORKGROUP) -> next layer's island_a (Sync.WORKGROUP):
                 # attn_o and ar_* are ordered by island_b's Sync.GRID (entry) and attn_peer -> X_READY ->
                 # ROUTE_READY -> moe_peer (exit), and accessed via rt.* inside island_b.
@@ -2406,7 +2477,7 @@ def make_tape_spec(
                     moe_x8,
                     moe_route,
                 ]
-                if not fuse_fp4_moe:
+                if not fuse_moe:
                     ib_writes.append(moe_act8)
                 if use_peer:
                     ib_reads.append(attn_peer)
@@ -2426,10 +2497,11 @@ def make_tape_spec(
             )
 
         out_moe_peer = moe_rs_peer if use_two_shot else moe_peer
-        if fuse_fp4_moe:
+        if fuse_moe:
             # Fused mt2_up -> mt2_down behind Sync.WORKGROUP (0 Sync.GRID): awaits
             # INK_IOD_ROUTE_READY_BASE internally, reads moe_x8/moe_route via rt.*, and
             # pushes moe_peer in its own phase (so PeerLines never pushes after a poll).
+            ic_body = _island_c_fp8_fused if fuse_fp8_moe else _island_c_fp4_fused
             ic_pages = (
                 CONTROL,
                 m_pages["moe_xs"],
@@ -2445,7 +2517,7 @@ def make_tape_spec(
             phases.append(
                 Phase(
                     "island_c",
-                    _island_c_fp4_fused,
+                    ic_body,
                     pages=ic_pages,
                     reads=(),
                     writes=ic_writes,
@@ -2600,6 +2672,7 @@ def compile_inkling2(
         _island_b_fp4: bodies_attn.preload_attn_wo_first_row,
         _island_b_fp4_fused: bodies_attn.preload_attn_wo_first_row,
         _island_b_fp8: bodies_attn.preload_attn_wo_first_row,
+        _island_b_fp8_fused: bodies_attn.preload_attn_wo_first_row,
         _wo_rs_push: bodies_attn.preload_attn_wo_first_row,
     }
     program = rtm.Program(

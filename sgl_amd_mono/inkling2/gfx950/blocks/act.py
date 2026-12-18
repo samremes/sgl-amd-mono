@@ -51,11 +51,86 @@ def tanh(x):
 
 
 def situ(gate, up):
-    """Paired SiTU gated activation: ``(4 * tanh(gate / 4) * sigmoid(gate)) * (25 * tanh(up / 25))``."""
+    """Accuracy-preserving 2-exp / 1-rcp paired SiTU ``(4, 25)``:
+    ``(4 * tanh(gate / 4) * sigmoid(gate)) * (25 * tanh(up / 25))``.
 
-    return (fx.Float32(4.0) * tanh(gate * fx.Float32(0.25)) * sigmoid(gate)) * (
-        fx.Float32(25.0) * tanh(up * fx.Float32(1.0 / 25.0))
-    )
+    With ``e = exp(-|g|/2) in [0, 1]`` and ``f = exp(-2|u|/25) in [0, 1]``,
+    ``den = (1 + e) * (1 + e^2) * (1 + f)`` lies strictly in ``[1, 8]`` (overflow-free)
+    and uses a single ``v_rcp_f32``. For ``|g| <= 0.5`` or ``|u| <= 3.125``, ``1 - e`` /
+    ``1 - f`` uses the degree-9 odd Taylor polynomial times ``(1 + e)`` / ``(1 + f)`` to
+    preserve full f32 accuracy down to sub-``1e-20`` inputs.
+    """
+
+    return situ_batch([gate], [up])[0]
+
+
+def situ_batch(gates, ups):
+    """Batch-scheduled 2-exp / 1-rcp SiTU ``(4, 25)`` issuing all ``exp2``s before ``rcp``s."""
+
+    one = fx.Float32(1.0)
+    zero = fx.Float32(0.0)
+    ags = [fly_math.absf(g) for g in gates]
+    aus = [fly_math.absf(u) for u in ups]
+    es = [
+        fx.Float32(fx.rocdl.exp2(T.f32, (ag * fx.Float32(-0.5 * LOG2E)).ir_value()))
+        for ag in ags
+    ]
+    fs = [
+        fx.Float32(
+            fx.rocdl.exp2(T.f32, (au * fx.Float32(-2.0 * LOG2E / 25.0)).ir_value())
+        )
+        for au in aus
+    ]
+    e2s = [e * e for e in es]
+    one_p_es = [one + e for e in es]
+    one_p_fs = [one + f for f in fs]
+    dens = [one_p_es[i] * (one + e2s[i]) * one_p_fs[i] for i in range(len(gates))]
+    inv_dens = [fx.Float32(fx.rocdl.rcp(T.f32, d.ir_value())) for d in dens]
+    out = []
+    for i in range(len(gates)):
+        g, u = gates[i], ups[i]
+        ag, au = ags[i], aus[i]
+        e, f, e2 = es[i], fs[i], e2s[i]
+        xg = g * fx.Float32(0.25)
+        sqg = xg * xg
+        small_g = xg * (
+            one
+            + sqg
+            * (
+                fx.Float32(-1.0 / 3.0)
+                + sqg
+                * (
+                    fx.Float32(2.0 / 15.0)
+                    + sqg
+                    * (fx.Float32(-17.0 / 315.0) + sqg * fx.Float32(62.0 / 2835.0))
+                )
+            )
+        )
+        one_m_e = one - e
+        signed_ge = (g < zero).select(-one_m_e, one_m_e)
+        num_g_base = (ag <= fx.Float32(0.5)).select(small_g * one_p_es[i], signed_ge)
+        num_g = (g < zero).select(num_g_base * e2, num_g_base)
+
+        xu = u * fx.Float32(1.0 / 25.0)
+        squ = xu * xu
+        small_u = xu * (
+            one
+            + squ
+            * (
+                fx.Float32(-1.0 / 3.0)
+                + squ
+                * (
+                    fx.Float32(2.0 / 15.0)
+                    + squ
+                    * (fx.Float32(-17.0 / 315.0) + squ * fx.Float32(62.0 / 2835.0))
+                )
+            )
+        )
+        one_m_f = one - f
+        signed_uf = (u < zero).select(-one_m_f, one_m_f)
+        num_u = (au <= fx.Float32(3.125)).select(small_u * one_p_fs[i], signed_uf)
+        out.append(fx.Float32(100.0) * num_g * num_u * inv_dens[i])
+    return out
 
 
 def log1p(u):
