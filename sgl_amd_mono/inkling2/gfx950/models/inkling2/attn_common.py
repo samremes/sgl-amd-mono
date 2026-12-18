@@ -411,6 +411,8 @@ def proj_m_block(rows: int, q_width: int = 1) -> int | None:
         return None
     if q_width <= 1 or q_width > TILED_M_BLOCK:
         return TILED_M_BLOCK
+    if q_width == 6:
+        return 24
     return (TILED_M_BLOCK // q_width) * q_width
 
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 import flydsl.compiler as flyc
 import flydsl.expr as fx
 from flydsl.expr import math as fm
+from flydsl.expr.typing import T
 
 from ... import formats
 from ... import runtime_core as rtm
@@ -5067,6 +5068,95 @@ def _run_gate_tiled(
                             )
 
 
+def _wave_any_live_pos(positions, lane, rows: int):
+    """Return wave-uniform bool ``any(positions[0:rows] >= 0)`` via batched coalesced ``vload`` + ``ballot``."""
+    pos_loads = []
+    for r0 in range(0, rows, LANES):
+        r = i32(r0) + lane
+        if r0 + LANES <= rows:
+            pos_loads.append((None, positions.vload(r, 1)))
+        else:
+            valid_r = r < i32(rows)
+            pos_loads.append((valid_r, positions.vload(valid_r.select(r, i32(0)), 1)))
+    fx.rocdl.sched_barrier(0)
+    lane_max_p = i32(-1)
+    for valid_r, p in pos_loads:
+        if valid_r is None:
+            lane_max_p = fx.max(lane_max_p, p)
+        else:
+            lane_max_p = valid_r.select(fx.max(lane_max_p, p), lane_max_p)
+    return fx.Int64(
+        fx.rocdl.ballot(T.i64, (lane_max_p >= i32(0)).ir_value())
+    ) != fx.Int64(0)
+
+
+def _wave_global_pos_stats(
+    positions, global_work, lane, rows: int, requests: int, q_width: int, Hkv: int
+):
+    """Return ``(any_live, total_capped, work0_splits)`` for global Island-A dispatch via wave-parallel loads."""
+    work0_load = global_work.vload(i32(5), 1)
+    lane_sum = i32(0)
+    any_lane_live = i32(0) != i32(0)
+    if q_width > 1:
+        req_loads = []
+        vw = 4 if q_width % 4 == 0 else (2 if q_width % 2 == 0 else 1)
+        for r0 in range(0, requests, LANES):
+            req_i = i32(r0) + lane
+            if r0 + LANES <= requests:
+                req_ok = None
+                safe_base = req_i * i32(q_width)
+            else:
+                req_ok = req_i < i32(requests)
+                safe_base = req_ok.select(req_i * i32(q_width), i32(0))
+            vecs = [
+                positions.vload(safe_base + i32(k * vw), vw)
+                for k in range(q_width // vw)
+            ]
+            req_loads.append((req_ok, vecs))
+        fx.rocdl.sched_barrier(0)
+        for req_ok, vecs in req_loads:
+            if vw == 1:
+                p_max = vecs[0]
+                for v in vecs[1:]:
+                    p_max = fx.max(p_max, v)
+            else:
+                elems = [vecs[k][e] for k in range(len(vecs)) for e in range(vw)]
+                p_max = elems[0]
+                for v in elems[1:]:
+                    p_max = fx.max(p_max, v)
+            live_r = (
+                (p_max >= i32(0)) if req_ok is None else (req_ok & (p_max >= i32(0)))
+            )
+            t_r = p_max + i32(1)
+            pair_max = (t_r + i32(MIN_TOKS_PER_SPLIT - 1)) // i32(MIN_TOKS_PER_SPLIT)
+            pair_max = (pair_max > i32(1)).select(pair_max, i32(1))
+            lane_sum = lane_sum + live_r.select(pair_max * i32(Hkv), i32(0))
+            any_lane_live = any_lane_live | live_r
+    else:
+        pos_loads = []
+        for r0 in range(0, rows, LANES):
+            r = i32(r0) + lane
+            if r0 + LANES <= rows:
+                pos_loads.append((None, positions.vload(r, 1)))
+            else:
+                valid_r = r < i32(rows)
+                pos_loads.append(
+                    (valid_r, positions.vload(valid_r.select(r, i32(0)), 1))
+                )
+        fx.rocdl.sched_barrier(0)
+        for valid_r, p in pos_loads:
+            live_r = (p >= i32(0)) if valid_r is None else (valid_r & (p >= i32(0)))
+            t_r = p + i32(1)
+            pair_max = (t_r + i32(MIN_TOKS_PER_SPLIT - 1)) // i32(MIN_TOKS_PER_SPLIT)
+            pair_max = (pair_max > i32(1)).select(pair_max, i32(1))
+            lane_sum = lane_sum + live_r.select(pair_max * i32(Hkv), i32(0))
+            any_lane_live = any_lane_live | live_r
+    any_live = fx.Int64(fx.rocdl.ballot(T.i64, any_lane_live.ir_value())) != fx.Int64(0)
+    total_capped = _rfl(mem.wave_reduce(lane_sum, lambda a, b: a + b))
+    work0_splits = _rfl(work0_load)
+    return any_live, total_capped, work0_splits
+
+
 @flyc.jit
 def run_attn_proj_and_attend_tiled(
     ctx, rt, pages, bufs, *, site, step, is_global: bool
@@ -5079,7 +5169,6 @@ def run_attn_proj_and_attend_tiled(
     H = rt.ink_attn_hidden
     Hq = rt.ink_attn_hq
     Hkv = rt.ink_attn_hkv
-    window = rt.ink_attn_window
     kv_splits = rt.ink_attn_kv_splits
     r_groups = -(-(Hq * D_REL) // HEAD_DIM)
     qkvrs_groups = 2 * Hkv + Hq + r_groups
@@ -5089,92 +5178,7 @@ def run_attn_proj_and_attend_tiled(
     gate_splits = _choose_gate_tiled_splits(Hq, H, rt.ink_attn_proj_splits, rows=rows)
     gate_units = Hq * m_blocks * gate_splits
 
-    max_toks = i32(0)
-    total_capped = i32(0)
-    if fx.const_expr(q_width > 1):
-        if fx.const_expr(wide):
-            for req_i in range(i32(0), i32(requests), i32(1)):
-                p_max = i32(-1)
-                p_min = i32(0x7FFFFFFF)
-                for qi in fx.range_constexpr(q_width):
-                    p_q = _rfl(bufs.ink_positions.load(req_i * i32(q_width) + i32(qi)))
-                    p_max = (p_q > p_max).select(p_q, p_max)
-                    p_min = ((p_q >= i32(0)) & (p_q < p_min)).select(p_q, p_min)
-                if p_max >= i32(0):
-                    if fx.const_expr(is_global):
-                        t_r = p_max + i32(1)
-                    else:
-                        cand = p_min - i32(window - 1)
-                        lo_r = (cand > i32(0)).select(cand, i32(0))
-                        t_r = p_max - lo_r + i32(1)
-                    max_toks = (t_r > max_toks).select(t_r, max_toks)
-                    pair_max = (t_r + i32(MIN_TOKS_PER_SPLIT - 1)) // i32(
-                        MIN_TOKS_PER_SPLIT
-                    )
-                    pair_max = (pair_max > i32(1)).select(pair_max, i32(1))
-                    total_capped = total_capped + pair_max * i32(Hkv)
-        else:
-            for req_i in fx.range_constexpr(requests):
-                p_max = i32(-1)
-                p_min = i32(0x7FFFFFFF)
-                for qi in fx.range_constexpr(q_width):
-                    p_q = _rfl(bufs.ink_positions.load(i32(req_i * q_width + qi)))
-                    p_max = (p_q > p_max).select(p_q, p_max)
-                    p_min = ((p_q >= i32(0)) & (p_q < p_min)).select(p_q, p_min)
-                if p_max >= i32(0):
-                    if fx.const_expr(is_global):
-                        t_r = p_max + i32(1)
-                    else:
-                        cand = p_min - i32(window - 1)
-                        lo_r = (cand > i32(0)).select(cand, i32(0))
-                        t_r = p_max - lo_r + i32(1)
-                    max_toks = (t_r > max_toks).select(t_r, max_toks)
-                    pair_max = (t_r + i32(MIN_TOKS_PER_SPLIT - 1)) // i32(
-                        MIN_TOKS_PER_SPLIT
-                    )
-                    pair_max = (pair_max > i32(1)).select(pair_max, i32(1))
-                    total_capped = total_capped + pair_max * i32(Hkv)
-    elif fx.const_expr(wide):
-        lane = ctx.tid % i32(LANES)
-        lane_max = i32(0)
-        lane_sum = i32(0)
-        for r0 in fx.range_constexpr(0, rows, LANES):
-            r = i32(r0) + lane
-            valid_r = r < i32(rows)
-            p = valid_r.select(
-                bufs.ink_positions.load(valid_r.select(r, i32(0))), i32(-1)
-            )
-            live_r = valid_r & (p >= i32(0))
-            if fx.const_expr(is_global):
-                t_r = p + i32(1)
-            else:
-                cand = p - i32(window - 1)
-                lo_r = (cand > i32(0)).select(cand, i32(0))
-                t_r = p - lo_r + i32(1)
-            t_live = live_r.select(t_r, i32(0))
-            pair_max = (t_r + i32(MIN_TOKS_PER_SPLIT - 1)) // i32(MIN_TOKS_PER_SPLIT)
-            pair_max = (pair_max > i32(1)).select(pair_max, i32(1))
-            lane_max = (t_live > lane_max).select(t_live, lane_max)
-            lane_sum = lane_sum + live_r.select(pair_max * i32(Hkv), i32(0))
-        max_toks = _rfl(mem.wave_reduce(lane_max, lambda a, b: fx.max(a, b)))
-        total_capped = _rfl(mem.wave_reduce(lane_sum, lambda a, b: a + b))
-    else:
-        for r in fx.range_constexpr(rows):
-            p = _rfl(bufs.ink_positions.load(i32(r)))
-            if p >= i32(0):
-                if fx.const_expr(is_global):
-                    t_r = p + i32(1)
-                else:
-                    cand = p - i32(window - 1)
-                    lo_r = (cand > i32(0)).select(cand, i32(0))
-                    t_r = p - lo_r + i32(1)
-                max_toks = (t_r > max_toks).select(t_r, max_toks)
-                pair_max = (t_r + i32(MIN_TOKS_PER_SPLIT - 1)) // i32(
-                    MIN_TOKS_PER_SPLIT
-                )
-                pair_max = (pair_max > i32(1)).select(pair_max, i32(1))
-                total_capped = total_capped + pair_max * i32(Hkv)
-
+    lane = ctx.tid % i32(LANES)
     active_w = (ctx.workers < i32(MAX_GLOBAL_WORK)).select(
         ctx.workers, i32(MAX_GLOBAL_WORK)
     )
@@ -5182,10 +5186,16 @@ def run_attn_proj_and_attend_tiled(
     # by 6x KV bandwidth and eliminates 512-tok/CTA tail skew.
     hp_sh = i32(1)
     use_short = i32(0) != i32(0)
-
     seqs = requests if q_width > 1 else rows
-    if fx.const_expr(is_global):
-        work0_splits = _rfl(bufs.ink_global_work.load(i32(5)))
+
+    if fx.const_expr(not is_global):
+        any_live = _wave_any_live_pos(bufs.ink_positions, lane, rows)
+        static_u = i32(seqs * Hkv * kv_splits)
+        split_ctas = (static_u < ctx.workers).select(static_u, ctx.workers)
+    else:
+        any_live, total_capped, work0_splits = _wave_global_pos_stats(
+            bufs.ink_positions, bufs.ink_global_work, lane, rows, requests, q_width, Hkv
+        )
         capped_w = (total_capped < active_w).select(total_capped, active_w)
         fallback_w = (i32(seqs * Hkv) < ctx.workers).select(
             i32(seqs * Hkv), ctx.workers
@@ -5193,11 +5203,8 @@ def run_attn_proj_and_attend_tiled(
         split_ctas = (work0_splits > i32(0)).select(
             capped_w, (work0_splits == i32(0)).select(fallback_w, i32(0))
         )
-    else:
-        static_u = i32(seqs * Hkv * kv_splits)
-        split_ctas = (static_u < ctx.workers).select(static_u, ctx.workers)
 
-    attend_ctas = (max_toks == i32(0)).select(i32(0), split_ctas)
+    attend_ctas = any_live.select(split_ctas, i32(0))
     fits_stage2 = (attend_ctas + i32(gate_units)) <= ctx.workers
     fits_stage1 = (i32(qkvrs_units + gate_units)) <= ctx.workers
 

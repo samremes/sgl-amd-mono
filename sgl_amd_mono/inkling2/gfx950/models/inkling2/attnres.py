@@ -770,8 +770,10 @@ def _spatial_signal_x_ready(
     tid: fx.Int32,
     *,
     single_wave: bool,
+    na_xready: int | None = None,
 ) -> None:
     x_tag = iod.iod_step_pos_tag(step, site, sub_id=sub_id)
+    xr_count = na if na_xready is None else na_xready
     if fx.const_expr(g_max > 1):
         fmb_base = _ubase(fmb_buf)
         if grp > _i(0):
@@ -793,25 +795,53 @@ def _spatial_signal_x_ready(
                     FSTRIDE,
                     x_tag,
                 )
+            if fx.const_expr(xr_count == na):
+                iod.signal_iod(
+                    rt.sync,
+                    iod.INK_IOD_X_READY_BASE,
+                    xr_count * 4,
+                    col_cta * _i(4),
+                    x_tag,
+                    tid,
+                    single_wave=False,
+                )
+            else:
+                mult = xr_count // na
+                rtm.wait_stores()
+                fx.barrier()
+                if tid == _i(0):
+                    iod_f = IodFlags(rt.sync, iod.INK_IOD_X_READY_BASE, xr_count * 4)
+                    for j in fx.range_constexpr(mult):
+                        iod_f.store((col_cta * _i(mult) + _i(j)) * _i(4), x_tag)
+    else:
+        if fx.const_expr(xr_count == na):
             iod.signal_iod(
                 rt.sync,
                 iod.INK_IOD_X_READY_BASE,
-                na * 4,
+                xr_count * 4,
                 col_cta * _i(4),
                 x_tag,
                 tid,
-                single_wave=False,
+                single_wave=single_wave,
             )
-    else:
-        iod.signal_iod(
-            rt.sync,
-            iod.INK_IOD_X_READY_BASE,
-            na * 4,
-            col_cta * _i(4),
-            x_tag,
-            tid,
-            single_wave=single_wave,
-        )
+        else:
+            mult = xr_count // na
+            if fx.const_expr(single_wave):
+                if mem.readfirstlane(fx.Int32(tid)) < _i(LANES):
+                    rtm.wait_stores()
+                    if tid == _i(0):
+                        iod_f = IodFlags(
+                            rt.sync, iod.INK_IOD_X_READY_BASE, xr_count * 4
+                        )
+                        for j in fx.range_constexpr(mult):
+                            iod_f.store((col_cta * _i(mult) + _i(j)) * _i(4), x_tag)
+            else:
+                rtm.wait_stores()
+                fx.barrier()
+                if tid == _i(0):
+                    iod_f = IodFlags(rt.sync, iod.INK_IOD_X_READY_BASE, xr_count * 4)
+                    for j in fx.range_constexpr(mult):
+                        iod_f.store((col_cta * _i(mult) + _i(j)) * _i(4), x_tag)
 
 
 def _load_stage1_tile_inputs(
@@ -2428,6 +2458,7 @@ def _compute_1pass_verify_sconv_tile(
     sconv_state_f32: bool,
     weight_elem,
     sconv_window_dedup: bool,
+    win_policy: mem.CachePolicy = mem.CachePolicy.AGENT,
 ) -> fx.Vector:
     """Stage ``x`` + ``(s1, s2)`` in ``ink_ar_lds``, sync once, compute causal W=4 FIR ShortConv + window store."""
     state_elem = fx.Float32 if sconv_state_f32 else fx.BFloat16
@@ -2496,7 +2527,7 @@ def _compute_1pass_verify_sconv_tile(
         sc_active,
         state_elem=state_elem,
         dedup=sconv_window_dedup,
-        policy=mem.CachePolicy.AGENT,
+        policy=mem.CachePolicy.AGENT | mem.CachePolicy.NT,
     )
     return fx.Vector.from_elements(y_out, dtype=fx.Float32)
 
@@ -2950,6 +2981,1089 @@ def _verify_1pass_run_block(
     )
 
 
+def _load_peer_vec8s(
+    peer,
+    codec: exchange.LineCodec,
+    rows: int,
+    safe_r,
+    cols: list,
+    peer_two_shot_gpr: int = 0,
+):
+    pieces = [(safe_r, c) for c in cols]
+    if peer_two_shot_gpr > 0:
+        return exchange.peer_load_ag(
+            peer, codec, rows, pieces, groups_per_rank=peer_two_shot_gpr
+        )
+    return exchange.peer_sums(peer, codec, rows, pieces)
+
+
+def _emit_part_vals(
+    pay_part_base: fx.Int64,
+    cta_base: fx.Int32,
+    lane_ok,
+    part_lim: int,
+    s: int,
+    sq_l: fx.Float32,
+    dts_l: list[fx.Float32],
+    part_stride: int,
+    num_queries: int,
+) -> None:
+    vals = (
+        row_sum2_dpp(sq_l, dts_l[0])
+        if num_queries == 1
+        else row_sum4_dpp(sq_l, dts_l[0], dts_l[1], dts_l[2])
+    )
+    at_part = lane_ok.select(cta_base + _i(s * part_stride), _i(part_lim))
+    mem.store(
+        pay_part_base,
+        at_part,
+        fx.Vector.from_elements(vals, fx.Float32),
+        fx.Float32,
+        part_stride,
+        mem.CachePolicy.AGENT,
+        extent=part_lim,
+    )
+
+
+def _stage1_verify_1pass_wide(
+    lds,
+    col_cta: fx.Int32,
+    wave: fx.Int32,
+    r16: fx.Int32,
+    lane16: fx.Int32,
+    col_base: fx.Int32,
+    blocks_base: fx.Int64,
+    partial_base: fx.Int64,
+    delta_base: fx.Int64,
+    query_base: fx.Int64,
+    sconv_state_base: fx.Int64,
+    sconv_w_base: fx.Int64,
+    sconv_slot_base: fx.Int64,
+    sconv_window_base: fx.Int64 | None,
+    pay_part_base_grp: fx.Int64,
+    nb: fx.Int32,
+    commit_block,
+    commit_slot: fx.Int32,
+    bypass_attnres,
+    has_delta,
+    *,
+    rows: int,
+    q: int,
+    hidden: int,
+    slots: int,
+    num_queries: int,
+    sconv_slots: int,
+    sconv_state_f32: bool,
+    sconv_weight_f32: bool,
+    sconv_time_first: bool,
+    sconv_window_reqs: int,
+    sconv_window_dedup: bool,
+    sconv_slot_zero_guard: bool,
+    na_col: int,
+    col_subs: int,
+    g_max: int,
+    tile_rows: int,
+    delta_peer=None,
+    codec: exchange.LineCodec = exchange.LineCodec.BF16,
+    peer_two_shot_gpr: int = 0,
+    tap_base: fx.Int64 | None = None,
+    tap_write=None,
+    tap_slot: fx.Int32 | None = None,
+    tap_total: int = 0,
+    aux_tap_packed: bool = False,
+    aux_tap_count: int = 1,
+    post_norm_tap: bool = False,
+    blk_rows: int,
+    r0: fx.Int32,
+    r_end: fx.Int32,
+):
+    """Multi-subtile Stage 1 for wide 1-pass verify (``col_subs`` x 128-col slices per CTA)."""
+    num_row_tiles = (blk_rows + tile_rows - 1) // tile_rows
+    requests = rows // q
+    reqs_per_tile = (blk_rows // q) if num_row_tiles == 1 else (tile_rows // q)
+    state_elem = fx.Float32 if sconv_state_f32 else fx.BFloat16
+    weight_elem = fx.Float32 if sconv_weight_f32 else fx.BFloat16
+
+    part_stride = 2 if num_queries == 1 else 4
+    row_words = _part_row_words(slots, part_stride, False)
+    cta_pstride = _cta_part_stride(na_col, blk_rows, row_words, g_groups=g_max)
+    assert g_max * na_col * cta_pstride <= PAY_MSQ - PAY_PART
+    part_lim = na_col * cta_pstride
+    nb_before = commit_block.select(commit_slot, nb)
+
+    cols = [col_base + _i(sub * COLS) + lane16 * _i(8) for sub in range(col_subs)]
+    tiles_sources: list[list[fx.Vector]] = []
+
+    for tile_idx in range(num_row_tiles):
+
+        def _do_tile(_ti=tile_idx):
+            local_r = _i(_ti * tile_rows) + r16
+            in_tile = (
+                (_i(1) == _i(1))
+                if fx.const_expr(tile_rows == 16)
+                else (r16 < _i(tile_rows))
+            )
+            safe_local_r = in_tile.select(fx.min(local_r, _i(blk_rows - 1)), _i(0))
+            row_t = r0 + local_r
+            row_live = in_tile & (row_t < r_end)
+            safe_r = row_live.select(row_t, _i(0))
+            sc_active = row_live & has_delta
+            req = safe_r // _i(q)
+            qi = safe_r % _i(q)
+            req_local = fx.min(r16 // _i(q), _i(reqs_per_tile - 1))
+            is_qi0 = qi == _i(0)
+            store_s12_ok = row_live & is_qi0
+            part_lane_ok = row_live & (lane16 == _i(0))
+            cta_base = col_cta * _i(cta_pstride) + safe_local_r * _i(row_words)
+
+            sq_h = [_f(0.0) for _ in range(slots)]
+            dt_h = [[_f(0.0) for _ in range(num_queries)] for _ in range(slots)]
+            sq_p = _f(0.0)
+            dt_p = [_f(0.0) for _ in range(num_queries)]
+            hist_subs: list[list[fx.Vector]] = []
+            partial_subs: list[fx.Vector] = []
+            slot_id = mem.load(
+                sconv_slot_base,
+                req,
+                fx.Int32,
+                1,
+                mem.CachePolicy.CACHED,
+                extent=requests,
+            )
+            peer_fns = (
+                _load_peer_vec8s(
+                    delta_peer, codec, rows, safe_r, cols, peer_two_shot_gpr
+                )
+                if delta_peer is not None
+                else None
+            )
+            row_total = rows * hidden
+
+            for sub in range(col_subs):
+                c_s = cols[sub]
+                old_bf16, raw_hist_bf16, _, _, _, _, _, _, _ = _load_stage1_tile_inputs(
+                    blocks_base,
+                    partial_base,
+                    delta_base,
+                    sconv_state_base,
+                    sconv_slot_base,
+                    safe_r,
+                    req,
+                    c_s,
+                    row_live,
+                    sc_active,
+                    sc_active & is_qi0,
+                    nb_before,
+                    rows=rows,
+                    hidden=hidden,
+                    slots=slots,
+                    slot_extent=requests,
+                    with_delta=False,
+                    with_sconv=False,
+                    sconv_slots=sconv_slots,
+                    state_elem=state_elem,
+                    sconv_time_first=sconv_time_first,
+                    sconv_slot_zero_guard=sconv_slot_zero_guard,
+                )
+                hist_bf16 = _commit_blocks_and_hist(
+                    blocks_base,
+                    old_bf16,
+                    raw_hist_bf16,
+                    safe_r,
+                    c_s,
+                    row_live,
+                    commit_block,
+                    commit_slot,
+                    rows=rows,
+                    slots=slots,
+                    hidden=hidden,
+                    with_delta=True,
+                )
+                q_vecs = _load_stage1_queries(
+                    query_base,
+                    c_s,
+                    nb,
+                    bypass_attnres,
+                    hidden=hidden,
+                    num_queries=num_queries,
+                )
+                for s in range(slots):
+                    hp = _bf16_pairs(hist_bf16[s])
+                    sv = hist_bf16[s].to(fx.Float32)
+                    sq_h[s] = sq_h[s] + _dot8_bf16(hp, hp)
+                    for qq in range(num_queries):
+                        dt_h[s][qq] = dt_h[s][qq] + _dot8(sv, q_vecs[qq])
+
+                s0, s1, s2, _, _ = sconv.load_sconv_state_vec8(
+                    sconv_state_base,
+                    slot_id,
+                    c_s,
+                    hidden,
+                    sconv_slots,
+                    sc_active & is_qi0,
+                    state_elem=state_elem,
+                    time_first=sconv_time_first,
+                    slot_zero_guard=sconv_slot_zero_guard,
+                    policy=mem.CachePolicy.AGENT,
+                )
+                if peer_fns is not None:
+                    x_f32 = peer_fns[sub]()
+                else:
+                    dl_bf16 = mem.load(
+                        delta_base,
+                        sc_active.select(safe_r * _i(hidden) + c_s, _i(row_total)),
+                        fx.BFloat16,
+                        8,
+                        mem.CachePolicy.AGENT,
+                        extent=row_total,
+                    )
+                    x_f32 = dl_bf16.to(fx.Float32)
+
+                if sub > 0:
+                    fx.barrier()
+                y_f32 = _compute_1pass_verify_sconv_tile(
+                    lds,
+                    r16,
+                    lane16,
+                    c_s,
+                    req,
+                    qi,
+                    req_local,
+                    is_qi0,
+                    store_s12_ok,
+                    x_f32,
+                    s0,
+                    s1,
+                    s2,
+                    sconv_w_base,
+                    has_delta,
+                    sconv_window_base,
+                    sc_active,
+                    q=q,
+                    reqs_per_tile=reqs_per_tile,
+                    hidden=hidden,
+                    sconv_window_reqs=sconv_window_reqs,
+                    sconv_state_f32=sconv_state_f32,
+                    weight_elem=weight_elem,
+                    sconv_window_dedup=sconv_window_dedup,
+                )
+                partial_bf16 = _finish_partial_and_store(
+                    partial_base,
+                    old_bf16.to(fx.Float32),
+                    y_f32,
+                    safe_r,
+                    c_s,
+                    sc_active,
+                    commit_block,
+                    has_delta,
+                    rows=rows,
+                    hidden=hidden,
+                    tap_base=tap_base,
+                    tap_write=tap_write,
+                    tap_slot=tap_slot,
+                    tap_total=tap_total,
+                    aux_tap_packed=aux_tap_packed,
+                    aux_tap_count=aux_tap_count,
+                    post_norm_tap=post_norm_tap,
+                )
+                pp = _bf16_pairs(partial_bf16)
+                ps = partial_bf16.to(fx.Float32)
+                sq_p = sq_p + _dot8_bf16(pp, pp)
+                for qq in range(num_queries):
+                    dt_p[qq] = dt_p[qq] + _dot8(ps, q_vecs[qq])
+                hist_subs.append(hist_bf16)
+                partial_subs.append(partial_bf16)
+
+            for s in range(slots):
+                _scf_if_void(
+                    _i(s) < nb,
+                    lambda s=s, cb=cta_base, pok=part_lane_ok, sh=sq_h[s], dh=dt_h[s]: (
+                        _emit_part_vals(
+                            pay_part_base_grp,
+                            cb,
+                            pok,
+                            part_lim,
+                            s,
+                            sh,
+                            dh,
+                            part_stride,
+                            num_queries,
+                        )
+                    ),
+                )
+            _emit_part_vals(
+                pay_part_base_grp,
+                cta_base,
+                part_lane_ok,
+                part_lim,
+                slots,
+                sq_p,
+                dt_p,
+                part_stride,
+                num_queries,
+            )
+            flat_sources = []
+            for sub in range(col_subs):
+                flat_sources.extend(hist_subs[sub])
+                flat_sources.append(partial_subs[sub])
+            return flat_sources
+
+        if tile_idx == 0:
+            flat_t = _do_tile(tile_idx)
+        else:
+            tile_live = (r0 + _i(tile_idx * tile_rows)) < r_end
+            flat_t = _scf_if_vecs(
+                tile_live,
+                col_subs * (slots + 1),
+                8,
+                fx.BFloat16,
+                lambda _ti=tile_idx, fn=_do_tile: fn(_ti),
+                lambda: [_zeros_bf16_8() for _ in range(col_subs * (slots + 1))],
+            )
+        tiles_sources.append(flat_t)
+        if tile_idx + 1 < num_row_tiles:
+            fx.barrier()
+
+    return tiles_sources
+
+
+def _stage2_msq_join2_wide(
+    ctx,
+    rt,
+    pages,
+    step,
+    site,
+    col_cta: fx.Int32,
+    cohort_idx: fx.Int32,
+    tid: fx.Int32,
+    lane: fx.Int32,
+    wave: fx.Int32,
+    r16: fx.Int32,
+    lane16: fx.Int32,
+    col_base: fx.Int32,
+    pay_part_base_grp: fx.Int64,
+    pay_msq_base_grp: fx.Int64,
+    fmb_base: fx.Int64,
+    nb: fx.Int32,
+    bypass_attnres,
+    tiles_sources: list[list[fx.Vector]],
+    norm_base: fx.Int64,
+    out_base: fx.Int64,
+    *,
+    rows: int,
+    hidden: int,
+    slots: int,
+    num_queries: int,
+    eps: float,
+    sub_id: int,
+    na_col: int,
+    col_subs: int,
+    g_max: int,
+    tile_rows: int,
+    out_bases: tuple[fx.Int64, ...] | None = None,
+    tap_base: fx.Int64 | None = None,
+    tap_write=None,
+    tap_slot: fx.Int32 | None = None,
+    tap_total: int = 0,
+    aux_tap_packed: bool = False,
+    aux_tap_count: int = 1,
+    post_norm_tap: bool = False,
+    blk_rows: int,
+    r0: fx.Int32,
+    r_end: fx.Int32,
+    join_round: int | fx.Int32 = 0,
+) -> None:
+    """Multi-subtile Stage 2 for wide 1-pass verify with XCD-local L2 MSQ join."""
+    ns = slots + 1
+    lds = pages.ink_ar_lds
+    num_row_tiles = (blk_rows + tile_rows - 1) // tile_rows
+    part_stride = 2 if num_queries == 1 else 4
+    row_words = _part_row_words(slots, part_stride, False)
+    cta_pstride = _cta_part_stride(na_col, blk_rows, row_words, g_groups=g_max)
+    nq_tot = blk_rows * ns * part_stride
+    max_g_lds = max(1, (OUT_RRMS_OFF - RED_OFF) // nq_tot)
+    g_part = _choose_groups(na_col, blk_rows * ns, max_groups=min(12, max_g_lds))
+
+    _reduce_part_to_lds(
+        lds,
+        tid,
+        pay_part_base_grp,
+        nb,
+        na_col,
+        blk_rows,
+        slots,
+        num_queries,
+        part_stride,
+        row_words,
+        cta_pstride,
+        g_part,
+        nq_tot,
+    )
+
+    cols = [col_base + _i(sub * COLS) + lane16 * _i(8) for sub in range(col_subs)]
+    msq_stride = 1 if num_queries == 1 else 4
+    cta_mstride = _cta_msq_stride(na_col, blk_rows, msq_stride, g_groups=g_max)
+    assert g_max * na_col * cta_mstride <= MAX_SPATIAL_CTAS * ROW_BLOCK * 4
+    msq_lim = na_col * cta_mstride
+    tiles_mixed = []
+
+    for tile_idx in range(num_row_tiles):
+
+        def _do_mix(_ti=tile_idx):
+            local_r_t = _i(_ti * tile_rows) + r16
+            in_tile_t = (
+                (_i(1) == _i(1))
+                if fx.const_expr(tile_rows == 16)
+                else (r16 < _i(tile_rows))
+            )
+            safe_local_r_t = in_tile_t.select(
+                fx.min(local_r_t, _i(blk_rows - 1)), _i(0)
+            )
+            row_live_t = in_tile_t & ((r0 + local_r_t) < r_end)
+
+            sq_tot, dt_tots = _read_lds_part_totals(
+                lds, safe_local_r_t, lane16, slots, num_queries, g_part, nq_tot
+            )
+            eff_ws = _softmax_eff_weights(
+                sq_tot, dt_tots, lane16, nb, slots, num_queries, hidden, eps
+            )
+            w_by_q = [
+                [_bcast_row16(eff_ws[qq], s, lane, blk_rows) for s in range(ns)]
+                for qq in range(num_queries)
+            ]
+
+            flat_src = tiles_sources[_ti]
+            mixed_flat: list[fx.Vector] = []
+            msq_acc = [_f(0.0) for _ in range(num_queries)]
+            for sub in range(col_subs):
+                sub_src = flat_src[sub * ns : (sub + 1) * ns]
+                m_sub = _mix_from_weights(
+                    sub_src, w_by_q, slots, num_queries, bypass_attnres, bf16_tiles=True
+                )
+                for qq in range(num_queries):
+                    msq_acc[qq] = msq_acc[qq] + _dot8(m_sub[qq], m_sub[qq])
+                mixed_flat.extend(m_sub)
+
+            msq_vals = [mem.row_reduce(msq_acc[qq], _add) for qq in range(num_queries)]
+            at_m = (row_live_t & (lane16 == _i(0))).select(
+                col_cta * _i(cta_mstride) + safe_local_r_t * _i(msq_stride), _i(msq_lim)
+            )
+            if num_queries == 1:
+                mem.store(
+                    pay_msq_base_grp,
+                    at_m,
+                    msq_vals[0],
+                    fx.Float32,
+                    1,
+                    mem.CachePolicy.AGENT,
+                    extent=msq_lim,
+                )
+            else:
+                msq_vals.append(_f(0.0))
+                mem.store(
+                    pay_msq_base_grp,
+                    at_m,
+                    fx.Vector.from_elements(msq_vals, fx.Float32),
+                    fx.Float32,
+                    4,
+                    mem.CachePolicy.AGENT,
+                    extent=msq_lim,
+                )
+            return mixed_flat
+
+        if tile_idx == 0:
+            mixed_t = _do_mix(tile_idx)
+        else:
+            tile_live = (r0 + _i(tile_idx * tile_rows)) < r_end
+            mixed_t = _scf_if_vecs(
+                tile_live,
+                col_subs * num_queries,
+                8,
+                fx.Float32,
+                lambda _ti=tile_idx, fn=_do_mix: fn(_ti),
+                lambda: [_zeros_f32_8() for _ in range(col_subs * num_queries)],
+            )
+        tiles_mixed.append(mixed_t)
+
+    msq_tag = _ar_join_tag(step, site, sub_id, join_round)
+    _xcd_l2_join(
+        ctx,
+        rt,
+        pages.control,
+        fmb_base,
+        FLG_PART + g_max * na_col * FSTRIDE,
+        cohort_idx,
+        col_cta,
+        na_col,
+        msq_tag,
+        tid,
+        False,
+    )
+
+    _reduce_msq_to_lds(
+        pay_msq_base_grp,
+        lds,
+        wave,
+        lane,
+        na_col,
+        blk_rows,
+        msq_stride,
+        cta_mstride,
+        msq_lim,
+        num_queries,
+        hidden,
+        eps,
+        OUT_RRMS_OFF,
+    )
+
+    for sub in range(col_subs):
+        c_s = cols[sub]
+        norm_vecs = _load_norm_vecs(
+            norm_base, c_s, hidden=hidden, num_queries=num_queries
+        )
+        for tile_idx in range(num_row_tiles):
+
+            def _emit_sub_tile(_ti=tile_idx, _sub=sub, _nv=norm_vecs, _cs=c_s):
+                local_r_t = _i(_ti * tile_rows) + r16
+                in_tile_t = (
+                    (_i(1) == _i(1))
+                    if fx.const_expr(tile_rows == 16)
+                    else (r16 < _i(tile_rows))
+                )
+                safe_local_r_t = in_tile_t.select(
+                    fx.min(local_r_t, _i(blk_rows - 1)), _i(0)
+                )
+                global_r_t = r0 + local_r_t
+                row_live_t = in_tile_t & (global_r_t < r_end)
+                safe_global_r_t = row_live_t.select(global_r_t, _i(0))
+                rrms_l = [
+                    lds[
+                        _i(OUT_RRMS_OFF) + safe_local_r_t * _i(num_queries) + _i(qq)
+                    ].bitcast(fx.Float32)
+                    for qq in range(num_queries)
+                ]
+                m_sub = tiles_mixed[_ti][_sub * num_queries : (_sub + 1) * num_queries]
+                _store_normed_output(
+                    m_sub,
+                    _nv,
+                    rrms_l,
+                    safe_global_r_t,
+                    _cs,
+                    row_live_t,
+                    rows,
+                    hidden,
+                    num_queries,
+                    out_base,
+                    out_bases=out_bases,
+                    tap_base=tap_base,
+                    tap_write=tap_write,
+                    tap_slot=tap_slot,
+                    tap_total=tap_total,
+                    aux_tap_packed=aux_tap_packed,
+                    aux_tap_count=aux_tap_count,
+                    post_norm_tap=post_norm_tap,
+                )
+
+            if tile_idx == 0:
+                _emit_sub_tile(tile_idx, sub, norm_vecs, c_s)
+            else:
+                tile_live = (r0 + _i(tile_idx * tile_rows)) < r_end
+                _scf_if_void(
+                    tile_live,
+                    lambda _ti=tile_idx, _sub=sub, _nv=norm_vecs, _cs=c_s, fn=_emit_sub_tile: (
+                        fn(_ti, _sub, _nv, _cs)
+                    ),
+                )
+
+    fx.barrier()
+
+
+def _verify_1pass_run_block_wide(
+    ctx,
+    rt,
+    pages,
+    step,
+    site,
+    lds,
+    col_cta: fx.Int32,
+    cohort_idx: fx.Int32,
+    tid: fx.Int32,
+    lane: fx.Int32,
+    wave: fx.Int32,
+    r16: fx.Int32,
+    lane16: fx.Int32,
+    col_base: fx.Int32,
+    blocks_base: fx.Int64,
+    partial_base: fx.Int64,
+    delta_base: fx.Int64,
+    query_base: fx.Int64,
+    norm_base: fx.Int64,
+    out_base: fx.Int64,
+    sconv_state_base: fx.Int64,
+    sconv_w_base: fx.Int64,
+    sconv_slot_base: fx.Int64,
+    sconv_window_base: fx.Int64 | None,
+    pay_part_base_grp: fx.Int64,
+    pay_msq_base_grp: fx.Int64,
+    fmb_base: fx.Int64,
+    nb: fx.Int32,
+    commit_block,
+    commit_slot: fx.Int32,
+    bypass_attnres,
+    has_delta,
+    *,
+    rows: int,
+    q: int,
+    hidden: int,
+    slots: int,
+    num_queries: int,
+    eps: float,
+    sub_id: int,
+    sconv_slots: int,
+    sconv_state_f32: bool,
+    sconv_weight_f32: bool,
+    sconv_time_first: bool,
+    sconv_window_reqs: int,
+    sconv_window_dedup: bool,
+    sconv_slot_zero_guard: bool,
+    na_col: int,
+    col_subs: int,
+    g_max: int,
+    tile_rows: int,
+    out_bases: tuple[fx.Int64, ...] | None,
+    delta_peer,
+    codec: exchange.LineCodec,
+    peer_two_shot_gpr: int,
+    tap_base: fx.Int64 | None,
+    tap_write,
+    tap_slot: fx.Int32 | None,
+    tap_total: int,
+    aux_tap_packed: bool = False,
+    aux_tap_count: int = 1,
+    post_norm_tap: bool = False,
+    blk_rows: int,
+    r0: fx.Int32,
+    r_end: fx.Int32,
+    join_round: int | fx.Int32,
+) -> None:
+    tiles_sources = _stage1_verify_1pass_wide(
+        lds,
+        col_cta,
+        wave,
+        r16,
+        lane16,
+        col_base,
+        blocks_base,
+        partial_base,
+        delta_base,
+        query_base,
+        sconv_state_base,
+        sconv_w_base,
+        sconv_slot_base,
+        sconv_window_base,
+        pay_part_base_grp,
+        nb,
+        commit_block,
+        commit_slot,
+        bypass_attnres,
+        has_delta,
+        rows=rows,
+        q=q,
+        hidden=hidden,
+        slots=slots,
+        num_queries=num_queries,
+        sconv_slots=sconv_slots,
+        sconv_state_f32=sconv_state_f32,
+        sconv_weight_f32=sconv_weight_f32,
+        sconv_time_first=sconv_time_first,
+        sconv_window_reqs=sconv_window_reqs,
+        sconv_window_dedup=sconv_window_dedup,
+        sconv_slot_zero_guard=sconv_slot_zero_guard,
+        na_col=na_col,
+        col_subs=col_subs,
+        g_max=g_max,
+        tile_rows=tile_rows,
+        delta_peer=delta_peer,
+        codec=codec,
+        peer_two_shot_gpr=peer_two_shot_gpr,
+        tap_base=tap_base,
+        tap_write=tap_write,
+        tap_slot=tap_slot,
+        tap_total=tap_total,
+        aux_tap_packed=aux_tap_packed,
+        aux_tap_count=aux_tap_count,
+        post_norm_tap=post_norm_tap,
+        blk_rows=blk_rows,
+        r0=r0,
+        r_end=r_end,
+    )
+
+    part_tag = _ar_join_tag(step, site, sub_id, join_round)
+    _xcd_l2_join(
+        ctx,
+        rt,
+        pages.control,
+        fmb_base,
+        FLG_PART,
+        cohort_idx,
+        col_cta,
+        na_col,
+        part_tag,
+        tid,
+        False,
+    )
+
+    _stage2_msq_join2_wide(
+        ctx,
+        rt,
+        pages,
+        step,
+        site,
+        col_cta,
+        cohort_idx,
+        tid,
+        lane,
+        wave,
+        r16,
+        lane16,
+        col_base,
+        pay_part_base_grp,
+        pay_msq_base_grp,
+        fmb_base,
+        nb,
+        bypass_attnres,
+        tiles_sources,
+        norm_base,
+        out_base,
+        rows=rows,
+        hidden=hidden,
+        slots=slots,
+        num_queries=num_queries,
+        eps=eps,
+        sub_id=sub_id,
+        na_col=na_col,
+        col_subs=col_subs,
+        g_max=g_max,
+        tile_rows=tile_rows,
+        out_bases=out_bases,
+        tap_base=tap_base,
+        tap_write=tap_write,
+        tap_slot=tap_slot,
+        tap_total=tap_total,
+        aux_tap_packed=aux_tap_packed,
+        aux_tap_count=aux_tap_count,
+        post_norm_tap=post_norm_tap,
+        blk_rows=blk_rows,
+        r0=r0,
+        r_end=r_end,
+        join_round=join_round,
+    )
+
+
+def _use_wide_xcd_1pass(
+    rows: int, q: int, hidden: int, num_queries: int, sconv_state_f32: bool
+) -> bool:
+    """Use XCD-local wide 1-pass verify (16x9x512 for 1Q, 8x18x256 for 3Q) on H=4608, rows > 32."""
+    if hidden != 4608 or rows <= 32:
+        return False
+    tile_rows = _verify_1pass_tile_rows(q, sconv_state_f32)
+    if num_queries == 1:
+        return ((rows + tile_rows - 1) // tile_rows) >= 2
+    return ((rows + 2 * tile_rows - 1) // (2 * tile_rows)) >= 2
+
+
+@flyc.jit
+def _fused_verify_attnres_1pass_wide(
+    ctx,
+    rt,
+    pages,
+    fmb_buf,
+    step,
+    site,
+    blocks_base: fx.Int64,
+    partial_base: fx.Int64,
+    delta_base: fx.Int64,
+    query_base: fx.Int64,
+    norm_base: fx.Int64,
+    out_base: fx.Int64,
+    sconv_state_base: fx.Int64,
+    sconv_w_base: fx.Int64,
+    sconv_slot_base: fx.Int64,
+    sconv_window_base: fx.Int64 | None,
+    nb: fx.Int32,
+    commit_block,
+    commit_slot: fx.Int32,
+    bypass_attnres,
+    has_delta,
+    *,
+    rows: int,
+    q: int,
+    hidden: int,
+    slots: int,
+    num_queries: int,
+    eps: float,
+    kind: str,
+    sconv_slots: int,
+    sconv_state_f32: bool,
+    sconv_weight_f32: bool,
+    sconv_time_first: bool,
+    sconv_window_reqs: int,
+    sconv_window_dedup: bool,
+    sconv_slot_zero_guard: bool,
+    signal_x_ready: bool,
+    out_bases: tuple[fx.Int64, ...] | None = None,
+    delta_peer=None,
+    codec: exchange.LineCodec = exchange.LineCodec.BF16,
+    peer_two_shot_gpr: int = 0,
+    tap_base: fx.Int64 | None = None,
+    tap_write=None,
+    tap_slot: fx.Int32 | None = None,
+    tap_total: int = 0,
+    aux_tap_packed: bool = False,
+    aux_tap_count: int = 1,
+    post_norm_tap: bool = False,
+):
+    """XCD-local wide 1-pass verify: 16x9 (512 cols, 1 tile) for 1Q and 8x18 (256 cols, 2 tiles) for 3Q."""
+    tile_rows = _verify_1pass_tile_rows(q, sconv_state_f32)
+    na_xready = hidden // COLS
+    sub_id = X_READY_SUB[kind]
+    lds = pages.ink_ar_lds
+    part_stride = 2 if num_queries == 1 else 4
+    msq_stride = 1 if num_queries == 1 else 4
+
+    is_16x9 = num_queries == 1
+    na_col = 9 if is_16x9 else 18
+    col_subs = 4 if is_16x9 else 2
+    col_stride = 512 if is_16x9 else 256
+    blk_rows_eff = tile_rows if is_16x9 else (2 * tile_rows)
+    num_row_blocks = (rows + blk_rows_eff - 1) // blk_rows_eff
+    g_max = min(num_row_blocks, 16 if is_16x9 else 8)
+
+    cta_pstride = _cta_part_stride(
+        na_col, blk_rows_eff, _part_row_words(slots, part_stride, False), g_groups=g_max
+    )
+    cta_mstride = _cta_msq_stride(na_col, blk_rows_eff, msq_stride, g_groups=g_max)
+    fmb_base = _ubase(fmb_buf)
+
+    active_xcds = min(num_row_blocks, 8) if is_16x9 else g_max
+    k_max = 1 if (not is_16x9 or num_row_blocks <= 8) else 2
+    req_per_xcd = na_col * k_max
+
+    xcd_ok = _i(1) == _i(1)
+    for xx in fx.range_constexpr(active_xcds):
+        cnt_x = pages.control[rtm.WorkerWord.XCD_COUNT_BASE + xx]
+        xcd_ok = xcd_ok & (cnt_x >= _i(req_per_xcd))
+    if ~xcd_ok:
+        if ctx.tid == _i(0):
+            pages.control[rtm.WorkerWord.ABORTED] = _i(1)
+            rtm.record_error(rt.sync, rt.mailbox, rtm.ExitStatus.RESIDENCY_TIMEOUT)
+        fx.barrier()
+
+    xcd = mem.readfirstlane(fx.Int32(ctx.xcd_id))
+    c_rank = mem.readfirstlane(fx.Int32(ctx.xcd_rank))
+    cohort_k = (
+        _i(0)
+        if fx.const_expr(k_max == 1)
+        else mem.readfirstlane(fx.Int32(c_rank // _i(na_col)))
+    )
+    col_cta = (
+        c_rank
+        if fx.const_expr(k_max == 1)
+        else mem.readfirstlane(fx.Int32(c_rank % _i(na_col)))
+    )
+    grp = (cohort_k * _i(active_xcds) + xcd) if fx.const_expr(k_max > 1) else xcd
+    cohort_idx = (xcd * _i(k_max) + cohort_k) if fx.const_expr(k_max > 1) else xcd
+    g_active = _i(g_max)
+
+    if (
+        xcd_ok
+        & (xcd < _i(active_xcds))
+        & (c_rank < _i(req_per_xcd))
+        & (grp < _i(g_max))
+    ):
+        tid = ctx.tid
+        pay_part_base_grp = _ubase(fmb_buf, PAY_PART) + fx.Int64(
+            grp * _i(na_col * cta_pstride) * _i(4)
+        )
+        pay_msq_base_grp = _ubase(fmb_buf, PAY_MSQ) + fx.Int64(
+            grp * _i(na_col * cta_mstride) * _i(4)
+        )
+
+        if fx.const_expr(num_row_blocks <= g_max):
+            r0 = grp * _i(blk_rows_eff)
+            r_end = fx.min(r0 + _i(blk_rows_eff), _i(rows))
+            lane_b = tid % _i(LANES)
+            wave_b = mem.readfirstlane(fx.Int32(tid // _i(LANES)))
+            r16_b = tid // _i(16)
+            lane16_b = tid % _i(16)
+            col_base_b = col_cta * _i(col_stride)
+            _verify_1pass_run_block_wide(
+                ctx,
+                rt,
+                pages,
+                step,
+                site,
+                lds,
+                col_cta,
+                cohort_idx,
+                tid,
+                lane_b,
+                wave_b,
+                r16_b,
+                lane16_b,
+                col_base_b,
+                blocks_base,
+                partial_base,
+                delta_base,
+                query_base,
+                norm_base,
+                out_base,
+                sconv_state_base,
+                sconv_w_base,
+                sconv_slot_base,
+                sconv_window_base,
+                pay_part_base_grp,
+                pay_msq_base_grp,
+                fmb_base,
+                nb,
+                commit_block,
+                commit_slot,
+                bypass_attnres,
+                has_delta,
+                rows=rows,
+                q=q,
+                hidden=hidden,
+                slots=slots,
+                num_queries=num_queries,
+                eps=eps,
+                sub_id=sub_id,
+                sconv_slots=sconv_slots,
+                sconv_state_f32=sconv_state_f32,
+                sconv_weight_f32=sconv_weight_f32,
+                sconv_time_first=sconv_time_first,
+                sconv_window_reqs=sconv_window_reqs,
+                sconv_window_dedup=sconv_window_dedup,
+                sconv_slot_zero_guard=sconv_slot_zero_guard,
+                na_col=na_col,
+                col_subs=col_subs,
+                g_max=g_max,
+                tile_rows=tile_rows,
+                out_bases=out_bases,
+                delta_peer=delta_peer,
+                codec=codec,
+                peer_two_shot_gpr=peer_two_shot_gpr,
+                tap_base=tap_base,
+                tap_write=tap_write,
+                tap_slot=tap_slot,
+                tap_total=tap_total,
+                aux_tap_packed=aux_tap_packed,
+                aux_tap_count=aux_tap_count,
+                post_norm_tap=post_norm_tap,
+                blk_rows=blk_rows_eff,
+                r0=r0,
+                r_end=r_end,
+                join_round=0,
+            )
+        else:
+            for blk in range(grp, _i(num_row_blocks), g_active):
+                blk_i = _i(blk)
+                r0 = blk_i * _i(blk_rows_eff)
+                r_end = fx.min(r0 + _i(blk_rows_eff), _i(rows))
+                join_round = blk_i // g_active
+                tid_b = rtm._launder_tid(tid)
+                lane_b = tid_b % _i(LANES)
+                wave_b = mem.readfirstlane(fx.Int32(tid_b // _i(LANES)))
+                r16_b = tid_b // _i(16)
+                lane16_b = tid_b % _i(16)
+                col_base_b = col_cta * _i(col_stride)
+                _verify_1pass_run_block_wide(
+                    ctx,
+                    rt,
+                    pages,
+                    step,
+                    site,
+                    lds,
+                    col_cta,
+                    cohort_idx,
+                    tid_b,
+                    lane_b,
+                    wave_b,
+                    r16_b,
+                    lane16_b,
+                    col_base_b,
+                    blocks_base,
+                    partial_base,
+                    delta_base,
+                    query_base,
+                    norm_base,
+                    out_base,
+                    sconv_state_base,
+                    sconv_w_base,
+                    sconv_slot_base,
+                    sconv_window_base,
+                    pay_part_base_grp,
+                    pay_msq_base_grp,
+                    fmb_base,
+                    nb,
+                    commit_block,
+                    commit_slot,
+                    bypass_attnres,
+                    has_delta,
+                    rows=rows,
+                    q=q,
+                    hidden=hidden,
+                    slots=slots,
+                    num_queries=num_queries,
+                    eps=eps,
+                    sub_id=sub_id,
+                    sconv_slots=sconv_slots,
+                    sconv_state_f32=sconv_state_f32,
+                    sconv_weight_f32=sconv_weight_f32,
+                    sconv_time_first=sconv_time_first,
+                    sconv_window_reqs=sconv_window_reqs,
+                    sconv_window_dedup=sconv_window_dedup,
+                    sconv_slot_zero_guard=sconv_slot_zero_guard,
+                    na_col=na_col,
+                    col_subs=col_subs,
+                    g_max=g_max,
+                    tile_rows=tile_rows,
+                    out_bases=out_bases,
+                    delta_peer=delta_peer,
+                    codec=codec,
+                    peer_two_shot_gpr=peer_two_shot_gpr,
+                    tap_base=tap_base,
+                    tap_write=tap_write,
+                    tap_slot=tap_slot,
+                    tap_total=tap_total,
+                    aux_tap_packed=aux_tap_packed,
+                    aux_tap_count=aux_tap_count,
+                    post_norm_tap=post_norm_tap,
+                    blk_rows=blk_rows_eff,
+                    r0=r0,
+                    r_end=r_end,
+                    join_round=join_round,
+                )
+
+        if fx.const_expr(signal_x_ready):
+            _spatial_signal_x_ready(
+                ctx,
+                rt,
+                pages.control,
+                fmb_buf,
+                step,
+                site,
+                sub_id,
+                na_col,
+                g_max,
+                g_active,
+                grp,
+                col_cta,
+                tid,
+                single_wave=False,
+                na_xready=na_xready,
+            )
+
+
 @flyc.jit
 def _fused_verify_attnres_1pass(
     ctx,
@@ -3002,6 +4116,60 @@ def _fused_verify_attnres_1pass(
     post_norm_tap: bool = False,
 ):
     """Single-pass ``q > 1`` verify ``sconv+window -> residual/commit -> BlockAttnRes -> RMSNorm``."""
+    if fx.const_expr(
+        _use_wide_xcd_1pass(rows, q, hidden, num_queries, sconv_state_f32)
+    ):
+        _fused_verify_attnres_1pass_wide(
+            ctx,
+            rt,
+            pages,
+            fmb_buf,
+            step,
+            site,
+            blocks_base,
+            partial_base,
+            delta_base,
+            query_base,
+            norm_base,
+            out_base,
+            sconv_state_base,
+            sconv_w_base,
+            sconv_slot_base,
+            sconv_window_base,
+            nb,
+            commit_block,
+            commit_slot,
+            bypass_attnres,
+            has_delta,
+            rows=rows,
+            q=q,
+            hidden=hidden,
+            slots=slots,
+            num_queries=num_queries,
+            eps=eps,
+            kind=kind,
+            sconv_slots=sconv_slots,
+            sconv_state_f32=sconv_state_f32,
+            sconv_weight_f32=sconv_weight_f32,
+            sconv_time_first=sconv_time_first,
+            sconv_window_reqs=sconv_window_reqs,
+            sconv_window_dedup=sconv_window_dedup,
+            sconv_slot_zero_guard=sconv_slot_zero_guard,
+            signal_x_ready=signal_x_ready,
+            out_bases=out_bases,
+            delta_peer=delta_peer,
+            codec=codec,
+            peer_two_shot_gpr=peer_two_shot_gpr,
+            tap_base=tap_base,
+            tap_write=tap_write,
+            tap_slot=tap_slot,
+            tap_total=tap_total,
+            aux_tap_packed=aux_tap_packed,
+            aux_tap_count=aux_tap_count,
+            post_norm_tap=post_norm_tap,
+        )
+        return
+
     na = hidden // COLS
     tile_rows = _verify_1pass_tile_rows(q, sconv_state_f32)
     max_blk_rows = 2 * tile_rows
