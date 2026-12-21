@@ -2649,6 +2649,7 @@ def compile_inkling2(
     embed_vocab_offset: int | None = None,
     trace_phases: bool = False,
     coherent: bool = True,
+    stop_on_timeout: bool = False,
 ):
     """Compile the whole-step Inkling-2-Small decode kernel over ``buffer_table`` + ``wtab``/``stab``."""
     keyed = (("sources", SOURCES),) + tuple(
@@ -2683,12 +2684,15 @@ def compile_inkling2(
             tuple(sorted(constants.items())),
             trace_phases,
             coherent,
+            stop_on_timeout,
         ),
+        stop_on_timeout=stop_on_timeout,
     )
     has_peers = bool(program.derived.peers)
 
     @flyc.kernel(
-        name=f"inkling2_decode_{program.fingerprint}", known_block_size=[THREADS, 1, 1]
+        name=f"inkling2_decode_{program.fingerprint}{'_stop' if stop_on_timeout else ''}",
+        known_block_size=[THREADS, 1, 1],
     )
     def kernel(
         buffer_table: fx.Tensor,
@@ -2718,7 +2722,8 @@ def compile_inkling2(
             rank=rank,
             sync=sync,
             mailbox=mailbox,
-            timeout_ticks=timeout_ticks,
+            timeout_ticks=rtm.grid_timeout_ticks(timeout_ticks),
+            stop_on_timeout=stop_on_timeout,
             ink_tables=EngineRt(engine, wtab=wtab, stab=stab),
             **constants,
             **buffers,

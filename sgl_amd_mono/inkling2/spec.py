@@ -85,6 +85,7 @@ SGLANG_READS = {
         "Requirements",
     ),
     "srt/runtime_context.py": (
+        "get_device",
         "get_parallel",
         "get_schedule",
         "get_spec",
@@ -778,6 +779,30 @@ class Inkling2MonoRunner:
         self.peers_by_width = {}
 
 
+MAX_STEP_DEADLINE_S = 150.0
+
+
+def _resolve_deadline_s(
+    deadline_s: float, *, max_deadline_s: float = MAX_STEP_DEADLINE_S
+) -> float:
+    """Resolve whole-step peer wait deadline: at least half ``watchdog_timeout`` (capped at ``max_deadline_s``).
+
+    SGLang caps ``ctx.deadline_s`` at 60 s, which is short for a single whole-step launch when
+    a transient host/disk/HiCache stall delays one rank; matching ``glm53``'s first-launch rule
+    uses up to half the server watchdog while still tripping well before the watchdog fires.
+    """
+    base = float(deadline_s)
+    try:
+        from sglang.srt.runtime_context import get_device
+
+        watchdog = getattr(get_device(), "watchdog_timeout", None)
+        if watchdog is not None and float(watchdog) > 0:
+            return min(max(base, 0.5 * float(watchdog)), float(max_deadline_s))
+    except (ImportError, AttributeError, AssertionError, RuntimeError):
+        pass
+    return base
+
+
 def _parallel_compile_order(
     widths: tuple[int, ...] | list[int], rank: int, tp: int
 ) -> list[int]:
@@ -1001,7 +1026,9 @@ def build_inkling2_runner(
             peers_by_width[w] = peer_groups_by_key[lkey]
 
     shared_buffers: dict[str, torch.Tensor] | None = None
-    per_session_flag_names = ("ink_attn_flags", "moe_exp_ready")
+    # Every buffer carrying monotonic step-keyed tags must stay private per StepSession:
+    # 1-shot (<=48) and 2-shot (>=64) sessions advance independent STEP_SEQUENCE counters.
+    per_session_flag_names = ("ink_attn_flags", "moe_exp_ready", "ink_ar_fmb")
     if all(hasattr(spec, "buffers") for spec in specs_by_w.values()):
         max_elems: dict[str, tuple[DType, int]] = {}
         for spec in specs_by_w.values():
@@ -1027,6 +1054,8 @@ def build_inkling2_runner(
     weight_tables = build_tables(bound_w.weights, {}, device=device)
     shared_steps: dict[tuple, Any] = {}
     session_buffers_by_key: dict[tuple, dict[str, torch.Tensor]] = {}
+    timeout_s = _resolve_deadline_s(float(ctx.deadline_s))
+    stop_on_timeout = bool(getattr(ctx, "stop_on_timeout", True))
 
     for w in widths:
         lkey = layout_key_by_w.get(w, ("tp1",))
@@ -1039,7 +1068,7 @@ def build_inkling2_runner(
             "rank": rank,
             "embed_vocab_local": bound_w.embed_vocab_local,
             "embed_vocab_offset": embed_offset_arg,
-            "timeout_seconds": float(ctx.deadline_s),
+            "timeout_seconds": timeout_s,
             **mode_args[w],
         }
         if shared_buffers is not None:
@@ -1073,6 +1102,7 @@ def build_inkling2_runner(
             cu_lds_bytes=cu_lds_bytes,
             embed_vocab_local=bound_w.embed_vocab_local,
             embed_vocab_offset=embed_offset_arg,
+            stop_on_timeout=stop_on_timeout,
             **mode_args[w],
         )
         if hasattr(sessions[w], "prepare"):

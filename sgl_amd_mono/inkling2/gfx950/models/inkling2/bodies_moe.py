@@ -6044,15 +6044,16 @@ def _wait_and_finalize_owned_groups(
 ):
     """Statically finalize groups owned by ``(eff_x, xcd_rank)`` so each CTA finalizes ``<= 1`` group."""
     has_ctrl = hasattr(pages, "control")
+    stop_on_timeout = bool(getattr(rt, "stop_on_timeout", False))
     g_lo = _rfl_i32((eff_x * i32(num_groups)) // i32(8))
     g_hi = _rfl_i32(((eff_x + i32(1)) * i32(num_groups)) // i32(8))
     if xcd_count > i32(0):
         for group in range(g_lo + ctx.xcd_rank, g_hi, xcd_count):
             cnt_idx = group * i32(ROUTER_CNT_STRIDE)
             ok0 = (
-                (pages.control[rtm.WorkerWord.ABORTED] == i32(0))
-                if fx.const_expr(has_ctrl)
-                else (i32(1) == i32(1))
+                (i32(1) == i32(1))
+                if fx.const_expr(stop_on_timeout or not has_ctrl)
+                else (pages.control[rtm.WorkerWord.ABORTED] == i32(0))
             )
             if (ctx.tid == i32(0)) & ok0:
                 seen = bufs.moe_down_cnt.load(cnt_idx)
@@ -6066,18 +6067,20 @@ def _wait_and_finalize_owned_groups(
                         ):
                             timed_out = i32(1)
                     if timed_out != i32(0):
-                        if fx.const_expr(has_ctrl):
-                            pages.control[rtm.WorkerWord.ABORTED] = i32(1)
-                        rtm.record_error(
-                            rt.sync, rt.mailbox, rtm.ExitStatus.GRID_SYNC_TIMEOUT
+                        rtm.handle_timeout(
+                            rt.sync,
+                            rt.mailbox,
+                            pages.control if fx.const_expr(has_ctrl) else None,
+                            rtm.ExitStatus.GRID_SYNC_TIMEOUT,
+                            stop_on_timeout=stop_on_timeout,
                         )
                 bufs.moe_down_cnt.store(cnt_idx, i32(0))
             fx.barrier()
             fx.memory_fence(syncscope=rtm.AGENT, ordering=fx.AtomicOrdering.Acquire)
             ok1 = (
-                (pages.control[rtm.WorkerWord.ABORTED] == i32(0))
-                if fx.const_expr(has_ctrl)
-                else (i32(1) == i32(1))
+                (i32(1) == i32(1))
+                if fx.const_expr(stop_on_timeout or not has_ctrl)
+                else (pages.control[rtm.WorkerWord.ABORTED] == i32(0))
             )
             if ok1:
                 _finalize_down_group(
@@ -7306,8 +7309,14 @@ def _signal_exp_done(
 
 @flyc.jit
 def _wait_exp_ready(ctx, rt, pages, bufs, item_idx, tag, use_iod_ready: bool):
+    stop_on_timeout = bool(getattr(rt, "stop_on_timeout", False))
     wave0 = _rfl_i32(ctx.tid) < i32(LANES)
-    if wave0 & (pages.control[rtm.WorkerWord.ABORTED] == i32(0)):  # noqa: SIM102
+    do_wait = (
+        wave0
+        if fx.const_expr(stop_on_timeout)
+        else (wave0 & (pages.control[rtm.WorkerWord.ABORTED] == i32(0)))
+    )
+    if do_wait:  # noqa: SIM102
         if ctx.tid == i32(0):
             if fx.const_expr(use_iod_ready):
                 flag_store = IodFlags(rt.sync, iod.INK_IOD_EXP_DONE_BASE, IOD_EXP_SLOTS)
@@ -7324,9 +7333,12 @@ def _wait_exp_ready(ctx, rt, pages, bufs, item_idx, tag, use_iod_ready: bool):
                     if (rtm.realtime() - start > rt.timeout_ticks) & (seen != tag):
                         timed_out = i32(1)
                 if timed_out != i32(0):
-                    pages.control[rtm.WorkerWord.ABORTED] = i32(1)
-                    rtm.record_error(
-                        rt.sync, rt.mailbox, rtm.ExitStatus.GRID_SYNC_TIMEOUT
+                    rtm.handle_timeout(
+                        rt.sync,
+                        rt.mailbox,
+                        pages.control,
+                        rtm.ExitStatus.GRID_SYNC_TIMEOUT,
+                        stop_on_timeout=stop_on_timeout,
                     )
     fx.barrier()
     fx.memory_fence(syncscope=rtm.WORKGROUP, ordering=fx.AtomicOrdering.Acquire)

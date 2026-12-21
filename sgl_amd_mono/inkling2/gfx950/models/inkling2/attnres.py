@@ -620,8 +620,14 @@ def _fmb_poll_done(
     *,
     single_wave: bool = False,
 ) -> None:
+    stop_on_timeout = bool(getattr(rt, "stop_on_timeout", False))
     wave0 = mem.readfirstlane(fx.Int32(ctx.tid)) < _i(LANES)
-    if wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == _i(0)):
+    do_wait = (
+        wave0
+        if fx.const_expr(stop_on_timeout)
+        else (wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == _i(0)))
+    )
+    if do_wait:
         lane = fx.Int32(ctx.tid) % _i(LANES)
         valid = lane < count
         safe_off = base_word + valid.select(lane * _i(stride), _i(0))
@@ -646,8 +652,13 @@ def _fmb_poll_done(
             if (rtm.realtime() - start > rt.timeout_ticks) & (ready == _i(0)):
                 timed_out = _i(1)
         if timed_out != _i(0):
-            ctrl_words[rtm.WorkerWord.ABORTED] = _i(1)
-            rtm.record_error(rt.sync, rt.mailbox, rtm.ExitStatus.GRID_SYNC_TIMEOUT)
+            rtm.handle_timeout(
+                rt.sync,
+                rt.mailbox,
+                ctrl_words,
+                rtm.ExitStatus.GRID_SYNC_TIMEOUT,
+                stop_on_timeout=stop_on_timeout,
+            )
     if fx.const_expr(not single_wave):
         fx.barrier()
     fx.memory_fence(syncscope=rtm.WORKGROUP, ordering=fx.AtomicOrdering.Acquire)
@@ -666,8 +677,14 @@ def _poll_iod_group(
     tag: fx.Int32,
 ) -> None:
     """Wave-0 parallel poll across ``count`` strided ``IodFlags`` slots starting at ``start_idx``."""
+    stop_on_timeout = bool(getattr(rt, "stop_on_timeout", False))
     wave0 = mem.readfirstlane(fx.Int32(ctx.tid)) < _i(LANES)
-    if wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == _i(0)):
+    do_wait = (
+        wave0
+        if fx.const_expr(stop_on_timeout)
+        else (wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == _i(0)))
+    )
+    if do_wait:
         iod_f = IodFlags(rt.sync, base_word, total_words)
         lane = fx.Int32(ctx.tid) % _i(LANES)
         start = rtm.realtime()
@@ -699,8 +716,13 @@ def _poll_iod_group(
                     if (rtm.realtime() - start > rt.timeout_ticks) & (ready == _i(0)):
                         timed_out = _i(1)
         if timed_out != _i(0):
-            ctrl_words[rtm.WorkerWord.ABORTED] = _i(1)
-            rtm.record_error(rt.sync, rt.mailbox, rtm.ExitStatus.GRID_SYNC_TIMEOUT)
+            rtm.handle_timeout(
+                rt.sync,
+                rt.mailbox,
+                ctrl_words,
+                rtm.ExitStatus.GRID_SYNC_TIMEOUT,
+                stop_on_timeout=stop_on_timeout,
+            )
     fx.barrier()
     fx.memory_fence(syncscope=rtm.WORKGROUP, ordering=fx.AtomicOrdering.Acquire)
 
@@ -3855,8 +3877,13 @@ def _fused_verify_attnres_1pass_wide(
         xcd_ok = xcd_ok & (cnt_x >= _i(req_per_xcd))
     if ~xcd_ok:
         if ctx.tid == _i(0):
-            pages.control[rtm.WorkerWord.ABORTED] = _i(1)
-            rtm.record_error(rt.sync, rt.mailbox, rtm.ExitStatus.RESIDENCY_TIMEOUT)
+            rtm.handle_timeout(
+                rt.sync,
+                rt.mailbox,
+                pages.control,
+                rtm.ExitStatus.RESIDENCY_TIMEOUT,
+                stop_on_timeout=bool(getattr(rt, "stop_on_timeout", False)),
+            )
         fx.barrier()
 
     xcd = mem.readfirstlane(fx.Int32(ctx.xcd_id))
@@ -4432,8 +4459,14 @@ def _xcd_l2_join(
             )
             fx.generic_store(p, tag, memory_order=rtm.MONOTONIC, syncscope=rtm.AGENT)
 
+    stop_on_timeout = bool(getattr(rt, "stop_on_timeout", False))
     wave0 = mem.readfirstlane(fx.Int32(tid)) < _i(LANES)
-    if wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == _i(0)):
+    do_wait = (
+        wave0
+        if fx.const_expr(stop_on_timeout)
+        else (wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == _i(0)))
+    )
+    if do_wait:
         lane = fx.Int32(tid) % _i(LANES)
         valid = lane < _i(nc)
         safe_off = xcd_flg_word + valid.select(lane * _i(FSTRIDE), _i(0))
@@ -4458,8 +4491,13 @@ def _xcd_l2_join(
             if (rtm.realtime() - start > rt.timeout_ticks) & (ready == _i(0)):
                 timed_out = _i(1)
         if timed_out != _i(0):
-            ctrl_words[rtm.WorkerWord.ABORTED] = _i(1)
-            rtm.record_error(rt.sync, rt.mailbox, rtm.ExitStatus.GRID_SYNC_TIMEOUT)
+            rtm.handle_timeout(
+                rt.sync,
+                rt.mailbox,
+                ctrl_words,
+                rtm.ExitStatus.GRID_SYNC_TIMEOUT,
+                stop_on_timeout=stop_on_timeout,
+            )
 
     if fx.const_expr(not single_wave):
         fx.barrier()
@@ -5039,8 +5077,13 @@ def _fused_attnres_xcd9_gram(
             min_xcd_cnt = fx.min(min_xcd_cnt, cnt_x)
     if ~xcd_ok:
         if ctx.tid == _i(0):
-            pages.control[rtm.WorkerWord.ABORTED] = _i(1)
-            rtm.record_error(rt.sync, rt.mailbox, rtm.ExitStatus.RESIDENCY_TIMEOUT)
+            rtm.handle_timeout(
+                rt.sync,
+                rt.mailbox,
+                pages.control,
+                rtm.ExitStatus.RESIDENCY_TIMEOUT,
+                stop_on_timeout=bool(getattr(rt, "stop_on_timeout", False)),
+            )
         fx.barrier()
 
     if fx.const_expr(k_max == 1):

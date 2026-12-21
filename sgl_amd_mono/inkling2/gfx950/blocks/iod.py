@@ -52,8 +52,14 @@ def poll_iod_range(
     barrier_after: bool = True,
 ):
     """Wave-0 parallel poll until all ``count`` strided slots in ``IodFlags`` equal ``tag``."""
+    stop_on_timeout = bool(getattr(rt, "stop_on_timeout", False))
     wave0 = mem.readfirstlane(fx.Int32(ctx.tid)) < fx.Int32(LANES)
-    if wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == fx.Int32(0)):
+    do_wait = (
+        wave0
+        if fx.const_expr(stop_on_timeout)
+        else (wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == fx.Int32(0)))
+    )
+    if do_wait:
         iod = IodFlags(rt.sync, base, count * stride)
         lane = fx.Int32(ctx.tid) % fx.Int32(LANES)
         start = rtm.realtime()
@@ -87,8 +93,13 @@ def poll_iod_range(
                     ):
                         timed_out = fx.Int32(1)
         if timed_out != fx.Int32(0):
-            ctrl_words[rtm.WorkerWord.ABORTED] = fx.Int32(1)
-            rtm.record_error(rt.sync, rt.mailbox, rtm.ExitStatus.GRID_SYNC_TIMEOUT)
+            rtm.handle_timeout(
+                rt.sync,
+                rt.mailbox,
+                ctrl_words,
+                rtm.ExitStatus.GRID_SYNC_TIMEOUT,
+                stop_on_timeout=stop_on_timeout,
+            )
     if fx.const_expr(barrier_after):
         fx.barrier()
     fx.memory_fence(syncscope=rtm.WORKGROUP, ordering=fx.AtomicOrdering.Acquire)
@@ -107,8 +118,14 @@ def poll_iod_strided(
     tag,
 ):
     """Wave-0 parallel poll across runtime ``count`` strided slots starting at ``start_idx``."""
+    stop_on_timeout = bool(getattr(rt, "stop_on_timeout", False))
     wave0 = mem.readfirstlane(fx.Int32(ctx.tid)) < fx.Int32(LANES)
-    if wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == fx.Int32(0)):
+    do_wait = (
+        wave0
+        if fx.const_expr(stop_on_timeout)
+        else (wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == fx.Int32(0)))
+    )
+    if do_wait:
         iod = IodFlags(rt.sync, base_word, total_words)
         lane = fx.Int32(ctx.tid) % fx.Int32(LANES)
         start = rtm.realtime()
@@ -129,8 +146,13 @@ def poll_iod_strided(
                 if (rtm.realtime() - start > rt.timeout_ticks) & (ready == fx.Int32(0)):
                     timed_out = fx.Int32(1)
         if timed_out != fx.Int32(0):
-            ctrl_words[rtm.WorkerWord.ABORTED] = fx.Int32(1)
-            rtm.record_error(rt.sync, rt.mailbox, rtm.ExitStatus.GRID_SYNC_TIMEOUT)
+            rtm.handle_timeout(
+                rt.sync,
+                rt.mailbox,
+                ctrl_words,
+                rtm.ExitStatus.GRID_SYNC_TIMEOUT,
+                stop_on_timeout=stop_on_timeout,
+            )
     fx.barrier()
     fx.memory_fence(syncscope=rtm.WORKGROUP, ordering=fx.AtomicOrdering.Acquire)
 
@@ -140,8 +162,14 @@ def poll_iod_mask(
     ctx, rt, ctrl_words, base: int, count: int, stride: int, mask_u32, tag
 ):
     """Wave-0 parallel poll until every slot ``idx < count`` with bit ``idx`` set in ``mask_u32`` equals ``tag``."""
+    stop_on_timeout = bool(getattr(rt, "stop_on_timeout", False))
     wave0 = mem.readfirstlane(fx.Int32(ctx.tid)) < fx.Int32(LANES)
-    if wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == fx.Int32(0)):
+    do_wait = (
+        wave0
+        if fx.const_expr(stop_on_timeout)
+        else (wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == fx.Int32(0)))
+    )
+    if do_wait:
         iod = IodFlags(rt.sync, base, count * stride)
         lane = fx.Int32(ctx.tid) % fx.Int32(LANES)
         in_range = lane < fx.Int32(count)
@@ -160,8 +188,13 @@ def poll_iod_mask(
             if (rtm.realtime() - start > rt.timeout_ticks) & (ready == fx.Int32(0)):
                 timed_out = fx.Int32(1)
         if timed_out != fx.Int32(0):
-            ctrl_words[rtm.WorkerWord.ABORTED] = fx.Int32(1)
-            rtm.record_error(rt.sync, rt.mailbox, rtm.ExitStatus.GRID_SYNC_TIMEOUT)
+            rtm.handle_timeout(
+                rt.sync,
+                rt.mailbox,
+                ctrl_words,
+                rtm.ExitStatus.GRID_SYNC_TIMEOUT,
+                stop_on_timeout=stop_on_timeout,
+            )
     fx.barrier()
     fx.memory_fence(syncscope=rtm.WORKGROUP, ordering=fx.AtomicOrdering.Acquire)
 
@@ -169,8 +202,14 @@ def poll_iod_mask(
 @flyc.jit
 def poll_iod_one(ctx, rt, ctrl_words, base: int, count: int, slot, tag):
     """Wave-0 poll until single slot ``IodFlags(rt.sync, base, count)[slot] == tag``."""
+    stop_on_timeout = bool(getattr(rt, "stop_on_timeout", False))
     wave0 = mem.readfirstlane(fx.Int32(ctx.tid)) < fx.Int32(LANES)
-    if wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == fx.Int32(0)):
+    do_wait = (
+        wave0
+        if fx.const_expr(stop_on_timeout)
+        else (wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == fx.Int32(0)))
+    )
+    if do_wait:
         iod = IodFlags(rt.sync, base, count)
         start = rtm.realtime()
         timed_out = fx.Int32(0)
@@ -182,7 +221,12 @@ def poll_iod_one(ctx, rt, ctrl_words, base: int, count: int, slot, tag):
             if (rtm.realtime() - start > rt.timeout_ticks) & (ready == fx.Int32(0)):
                 timed_out = fx.Int32(1)
         if timed_out != fx.Int32(0):
-            ctrl_words[rtm.WorkerWord.ABORTED] = fx.Int32(1)
-            rtm.record_error(rt.sync, rt.mailbox, rtm.ExitStatus.GRID_SYNC_TIMEOUT)
+            rtm.handle_timeout(
+                rt.sync,
+                rt.mailbox,
+                ctrl_words,
+                rtm.ExitStatus.GRID_SYNC_TIMEOUT,
+                stop_on_timeout=stop_on_timeout,
+            )
     fx.barrier()
     fx.memory_fence(syncscope=rtm.WORKGROUP, ordering=fx.AtomicOrdering.Acquire)

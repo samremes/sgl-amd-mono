@@ -392,7 +392,14 @@ def reduce_and_broadcast_ag(
         token = (local_line % i32(lpg)) * i32(EXCH_TOKENS) + t8
         live = token < i32(batch)
         gates = rs_lines.wait([local_line])[0]
-        ok = mem.readfirstlane(rs_lines._peers.words[WorkerWord.ABORTED]) == i32(0)
+        stop_on_timeout = bool(getattr(rs_lines._peers, "stop_on_timeout", False))
+        ok = (
+            (i32(1) == i32(1))
+            if fx.const_expr(stop_on_timeout)
+            else (
+                mem.readfirstlane(rs_lines._peers.words[WorkerWord.ABORTED]) == i32(0)
+            )
+        )
         base = local_line * i32(rs_words)
         if fx.const_expr(rs_codec is LineCodec.BF16):
             loaded = [

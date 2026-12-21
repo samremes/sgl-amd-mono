@@ -707,6 +707,44 @@ def record_error(sync, mailbox, code):
         system_store(mailbox, _MAILBOX_STATUS, fx.Int32(code))
 
 
+@flyc.jit
+def fail_launch(sync, mailbox, code):
+    """End a timed-out launch immediately: record ``code``, drain stores, then fault at 0x0.
+
+    Matches SGLang's monokernel contract: a volatile store to the null page tears down the
+    queue immediately so no aborted worker can execute unsynchronized phases on missing data,
+    and address 0x0 distinguishes a deliberate wait timeout from an accidental memory fault.
+    """
+
+    record_error(sync, mailbox, code)
+    wait_stores()
+    fx.generic_store(
+        fx.inttoptr(
+            fx.PointerType.get(fx.Int32.ir_type, fx.AddressSpace.Global, 4),
+            fx.Int64(0),
+        ),
+        fx.Int32(1),
+        volatile=True,
+    )
+
+
+def handle_timeout(sync, mailbox, words, code, *, stop_on_timeout: bool = False):
+    """Handle a timed-out wait: fail-stop at 0x0 when ``stop_on_timeout``, else mark ``ABORTED``."""
+
+    if fx.const_expr(stop_on_timeout):
+        fail_launch(sync, mailbox, code)
+    else:
+        if words is not None:
+            words[WorkerWord.ABORTED] = fx.Int32(1)
+        record_error(sync, mailbox, code)
+
+
+def grid_timeout_ticks(timeout_ticks):
+    """Intra-GPU wait deadline (1.25x ``timeout_ticks``) so peer waits time out first as ``PEER_TIMEOUT``."""
+
+    return timeout_ticks + (timeout_ticks >> fx.Int64(2))
+
+
 class Accessor(TraceInvariant):
     """A phase's view of one global buffer, bound by the sequencer.
 
@@ -1023,7 +1061,15 @@ def phase_ctx(ctx):
 
 @flyc.jit
 def startup(
-    words, sync, mailbox, worker_map, expected_workers, timeout_ticks, iod_parity=None
+    words,
+    sync,
+    mailbox,
+    worker_map,
+    expected_workers,
+    timeout_ticks,
+    iod_parity=None,
+    *,
+    stop_on_timeout: bool = False,
 ):
     """Residency ticket, then XCD-contiguous worker ids.
 
@@ -1055,6 +1101,9 @@ def startup(
             )
             if realtime() - start > timeout_ticks:
                 timed_out = fx.Int32(1)
+        if fx.const_expr(stop_on_timeout):  # noqa: SIM102
+            if timed_out != fx.Int32(0):
+                fail_launch(sync, mailbox, ExitStatus.RESIDENCY_TIMEOUT)
         base = fx.Int32(0)
         counts = []
         for other in fx.range_constexpr(MAX_XCDS):
@@ -1068,14 +1117,20 @@ def startup(
             if fx.Int32(other) < xcd:
                 base = base + count
         xcd_worker = _xcd_round_robin_worker(counts, xcd, xcd_rank)
-        failed = timed_out != fx.Int32(0)
-        worker = failed.select(fx.Int32(0), base + xcd_rank)
-        if failed:
-            record_error(sync, mailbox, ExitStatus.RESIDENCY_TIMEOUT)
-        if timed_out == fx.Int32(0):
+        if fx.const_expr(stop_on_timeout):
+            worker = base + xcd_rank
             worker_map[worker * fx.Int32(3)] = xcd
             worker_map[worker * fx.Int32(3) + fx.Int32(1)] = xcd_rank
             worker_map[worker * fx.Int32(3) + fx.Int32(2)] = hw_id
+        else:
+            failed = timed_out != fx.Int32(0)
+            worker = failed.select(fx.Int32(0), base + xcd_rank)
+            if failed:
+                record_error(sync, mailbox, ExitStatus.RESIDENCY_TIMEOUT)
+            if timed_out == fx.Int32(0):
+                worker_map[worker * fx.Int32(3)] = xcd
+                worker_map[worker * fx.Int32(3) + fx.Int32(1)] = xcd_rank
+                worker_map[worker * fx.Int32(3) + fx.Int32(2)] = hw_id
         words[WorkerWord.WORKER] = worker
         words[WorkerWord.XCD] = xcd
         words[WorkerWord.XCD_RANK] = xcd_rank
@@ -1104,8 +1159,12 @@ def startup(
         else:
             words[WorkerWord.IOD_PARITY] = fx.Int32(0)
         words[WorkerWord.EPOCH] = fx.Int32(0)
-        words[WorkerWord.ABORTED] = timed_out
-        words[WorkerWord.RUNNING] = fx.Int32(1) - timed_out
+        words[WorkerWord.ABORTED] = (
+            fx.Int32(0) if fx.const_expr(stop_on_timeout) else timed_out
+        )
+        words[WorkerWord.RUNNING] = (
+            fx.Int32(1) if fx.const_expr(stop_on_timeout) else (fx.Int32(1) - timed_out)
+        )
         words[WorkerWord.VERDICT] = fx.Int32(ExitStatus.RUNNING)
     fx.barrier()
     return WorkerCtx(
@@ -1119,15 +1178,17 @@ def startup(
 
 
 @flyc.jit
-def grid_sync(ctx, words, sync, mailbox, timeout_ticks):
+def grid_sync(
+    ctx, words, sync, mailbox, timeout_ticks, *, stop_on_timeout: bool = False
+):
     """Grid sync: one arrival per worker on one of its XCD's stripe counters."""
 
-    grid_arrive(ctx, words, sync)
-    grid_wait(ctx, words, sync, mailbox, timeout_ticks)
+    grid_arrive(ctx, words, sync, stop_on_timeout=stop_on_timeout)
+    grid_wait(ctx, words, sync, mailbox, timeout_ticks, stop_on_timeout=stop_on_timeout)
 
 
 @flyc.jit
-def grid_arrive(ctx, words, sync):
+def grid_arrive(ctx, words, sync, *, stop_on_timeout: bool = False):
     """First half of ``grid_sync``: drain this worker's stores, then arrive."""
 
     wait_stores()
@@ -1135,8 +1196,8 @@ def grid_arrive(ctx, words, sync):
     stripes = fx.Int32(ARRIVE_STRIPES)
     if ctx.tid == fx.Int32(0):
         words[WorkerWord.EPOCH] = words[WorkerWord.EPOCH] + fx.Int32(1)
-        if words[WorkerWord.ABORTED] == fx.Int32(0):
-            stripe = ctx.xcd_id * stripes + ctx.xcd_rank % stripes
+        stripe = ctx.xcd_id * stripes + ctx.xcd_rank % stripes
+        if fx.const_expr(stop_on_timeout):
             if fx.const_expr(IOD_SYNC):
                 for copy in fx.range_constexpr(2):
                     fx.atomic_add(
@@ -1150,15 +1211,37 @@ def grid_arrive(ctx, words, sync):
                     fx.Int32(1),
                     syncscope=AGENT,
                 )
+        else:
+            if words[WorkerWord.ABORTED] == fx.Int32(0):
+                if fx.const_expr(IOD_SYNC):
+                    for copy in fx.range_constexpr(2):
+                        fx.atomic_add(
+                            ptr(sync, iod_stripe_word(stripe, copy)),
+                            fx.Int32(1),
+                            syncscope=AGENT,
+                        )
+                else:
+                    fx.atomic_add(
+                        ptr(sync, sync_word(ARRIVE_BASE, stripe)),
+                        fx.Int32(1),
+                        syncscope=AGENT,
+                    )
 
 
 @flyc.jit
-def grid_wait(ctx, words, sync, mailbox, timeout_ticks):
+def grid_wait(
+    ctx, words, sync, mailbox, timeout_ticks, *, stop_on_timeout: bool = False
+):
     """Second half of ``grid_sync``: wait until every worker has arrived."""
 
     stripes = fx.Int32(ARRIVE_STRIPES)
     wave0 = mem.readfirstlane(ctx.tid) < fx.Int32(MAX_XCDS * ARRIVE_STRIPES)
-    if wave0 & (words[WorkerWord.ABORTED] == fx.Int32(0)):
+    do_wait = (
+        wave0
+        if fx.const_expr(stop_on_timeout)
+        else (wave0 & (words[WorkerWord.ABORTED] == fx.Int32(0)))
+    )
+    if do_wait:
         stripe = ctx.tid % stripes
         xcd_count = words[WorkerWord.XCD_COUNT_BASE + ctx.tid // stripes]
         count = (xcd_count + stripes - fx.Int32(1) - stripe) // stripes
@@ -1181,8 +1264,13 @@ def grid_wait(ctx, words, sync, mailbox, timeout_ticks):
             if realtime() - start > timeout_ticks:
                 timed_out = fx.Int32(1)
         if timed_out != fx.Int32(0):
-            words[WorkerWord.ABORTED] = fx.Int32(1)
-            record_error(sync, mailbox, ExitStatus.GRID_SYNC_TIMEOUT)
+            handle_timeout(
+                sync,
+                mailbox,
+                words,
+                ExitStatus.GRID_SYNC_TIMEOUT,
+                stop_on_timeout=stop_on_timeout,
+            )
     fx.barrier()
     fx.memory_fence(syncscope=WORKGROUP, ordering=fx.AtomicOrdering.Acquire)
 
@@ -1414,10 +1502,18 @@ class Program(TraceInvariant):
     sources for soundness across in-tree and extracted bundles.
     """
 
-    def __init__(self, spec: TapeSpec, *sources, constants=None, prefetch=None):
+    def __init__(
+        self,
+        spec: TapeSpec,
+        *sources,
+        constants=None,
+        prefetch=None,
+        stop_on_timeout: bool = False,
+    ):
         self.spec = spec
         self.derived = spec.check()
         self.prefetch = dict(prefetch or {})
+        self.stop_on_timeout = bool(stop_on_timeout)
         if CONTROL not in spec.runtime_pages:
             raise ValueError(f"the spec must declare the runtime page {CONTROL!r}")
         preloads = {
@@ -1465,7 +1561,9 @@ class Program(TraceInvariant):
             has_peers=bool(self.derived.peers), iod=IOD_SYNC
         )
         self.source_key = source_key(*runtime_mods, *sources, *bodies, *hooks, *hosts)
-        constants_key = hashlib.sha256(repr(constants).encode()).hexdigest()[:16]
+        constants_key = hashlib.sha256(
+            repr((constants, self.stop_on_timeout)).encode()
+        ).hexdigest()[:16]
         self.cache_key = f"{self.derived.fingerprint}-{self.source_key}-{constants_key}"
         self.traced: dict[str, int] = {}
 
@@ -1619,14 +1717,16 @@ class Program(TraceInvariant):
             else (table if isinstance(table, fx.Int64) else mem.base_i64(table))
         )
         seed_base = None if table_addr is None else launder(table_addr)
+        grid_timeout = grid_timeout_ticks(timeout_ticks)
         ctx = startup(
             words,
             sync,
             mailbox,
             worker_map,
             expected_workers,
-            timeout_ticks,
+            grid_timeout,
             self.iod_parity,
+            stop_on_timeout=self.stop_on_timeout,
         )
         seed(ctx, bind(rt, seed_base, Handles), runtime_pages)
         fx.barrier()
@@ -1635,7 +1735,13 @@ class Program(TraceInvariant):
             from .runtime_peer import PeerTable
 
             peer_table = PeerTable(
-                peers, self.spec.ranks, words, sync, mailbox, timeout_ticks
+                peers,
+                self.spec.ranks,
+                words,
+                sync,
+                mailbox,
+                timeout_ticks,
+                stop_on_timeout=self.stop_on_timeout,
             )
         sequencer = Sequencer(
             program=self,
@@ -1646,7 +1752,7 @@ class Program(TraceInvariant):
             sync=sync,
             mailbox=mailbox,
             step_ticks=step_ticks,
-            timeout_ticks=timeout_ticks,
+            timeout_ticks=grid_timeout,
             coherent=coherent,
             phase_ticks=phase_ticks,
             peers=peer_table,
@@ -1816,13 +1922,25 @@ class Sequencer(TraceInvariant):
                     slots
                 ) + fx.Int32(index * tools.TRACE_STRIDE)
             if phase.sync_before is Sync.GRID:
-                grid_arrive(ctx, self.words, self.sync)
+                grid_arrive(
+                    ctx,
+                    self.words,
+                    self.sync,
+                    stop_on_timeout=self.program.stop_on_timeout,
+                )
                 arrived = realtime() if traced and tools.TRACE_WAIT else None
                 if hook is not None:
                     extra["prefetched"] = hook(
                         ctx, phase_rt, site=site, step=step, **own
                     )
-                grid_wait(ctx, self.words, self.sync, self.mailbox, self.timeout_ticks)
+                grid_wait(
+                    ctx,
+                    self.words,
+                    self.sync,
+                    self.mailbox,
+                    self.timeout_ticks,
+                    stop_on_timeout=self.program.stop_on_timeout,
+                )
                 if arrived is not None:
                     tools._add_wait(
                         ctx, self.phase_ticks, slot + fx.Int32(1), realtime() - arrived

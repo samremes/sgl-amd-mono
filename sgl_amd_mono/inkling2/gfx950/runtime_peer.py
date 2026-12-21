@@ -15,8 +15,8 @@ from .runtime_core import (
     TraceInvariant,
     WorkerWord,
     _affine,
+    handle_timeout,
     realtime,
-    record_error,
     wait_stores,
 )
 from .spec import PEER_PAIR_BYTES, DType
@@ -48,7 +48,17 @@ class PeerTable(TraceInvariant):
     timeout are what ``peer_wait`` needs to give up.
     """
 
-    def __init__(self, binding, ranks, words, sync, mailbox, timeout_ticks):
+    def __init__(
+        self,
+        binding,
+        ranks,
+        words,
+        sync,
+        mailbox,
+        timeout_ticks,
+        *,
+        stop_on_timeout: bool = False,
+    ):
         self.ranks = ranks
         self.rank = binding.rank
         self.bases = tuple(
@@ -61,6 +71,7 @@ class PeerTable(TraceInvariant):
         self.sync = sync
         self.mailbox = mailbox
         self.timeout_ticks = timeout_ticks
+        self.stop_on_timeout = bool(stop_on_timeout)
         self._polled_names: set[str] = set()
         """Exchanges polled in the phase being traced; the sequencer clears it per phase."""
 
@@ -531,22 +542,34 @@ def peer_wait(accessor, locations):
 
     peers = accessor._peers
     count = len(locations)
-    deadline = peers.timeout_ticks >> fx.Int64(1)
-    skip = peers.words[WorkerWord.ABORTED]
+    deadline = peers.timeout_ticks
+    stop_on_timeout = bool(getattr(peers, "stop_on_timeout", False))
     start = realtime()
     timed_out = fx.Int32(0)
     pairs = accessor._load_pairs(locations)
-    while (
-        accessor._pending(pairs, count)
-        & (skip == fx.Int32(0))
-        & (timed_out == fx.Int32(0))
-    ):
-        pairs = accessor._load_pairs(locations)
-        if (realtime() - start > deadline) & accessor._pending(pairs, count):
-            timed_out = fx.Int32(1)
+    if fx.const_expr(stop_on_timeout):
+        while accessor._pending(pairs, count) & (timed_out == fx.Int32(0)):
+            pairs = accessor._load_pairs(locations)
+            if (realtime() - start > deadline) & accessor._pending(pairs, count):
+                timed_out = fx.Int32(1)
+    else:
+        skip = peers.words[WorkerWord.ABORTED]
+        while (
+            accessor._pending(pairs, count)
+            & (skip == fx.Int32(0))
+            & (timed_out == fx.Int32(0))
+        ):
+            pairs = accessor._load_pairs(locations)
+            if (realtime() - start > deadline) & accessor._pending(pairs, count):
+                timed_out = fx.Int32(1)
     if timed_out != fx.Int32(0):
-        peers.words[WorkerWord.ABORTED] = fx.Int32(1)
-        record_error(peers.sync, peers.mailbox, ExitStatus.PEER_TIMEOUT)
+        handle_timeout(
+            peers.sync,
+            peers.mailbox,
+            peers.words,
+            ExitStatus.PEER_TIMEOUT,
+            stop_on_timeout=stop_on_timeout,
+        )
     return tuple(accessor._values(pairs, count))
 
 

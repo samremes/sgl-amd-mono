@@ -1693,7 +1693,15 @@ def _attend_relbias_verify_splitkv(
                                             * i32(VERIFY_FLAG_STRIDE),
                                             done_tag,
                                         )
-                                if pages.control[rtm.WorkerWord.ABORTED] == i32(0):
+                                if (
+                                    (i32(1) == i32(1))
+                                    if fx.const_expr(
+                                        bool(getattr(rt, "stop_on_timeout", False))
+                                    )
+                                    else (
+                                        pages.control[rtm.WorkerWord.ABORTED] == i32(0)
+                                    )
+                                ):
                                     if fx.const_expr(wait_gate_tag is not None):
                                         _poll_gate_ready(
                                             ctx,
@@ -1819,7 +1827,16 @@ def _attend_relbias_verify_splitkv(
                                                 * i32(VERIFY_FLAG_STRIDE),
                                                 done_tag_l1,
                                             )
-                                    if pages.control[rtm.WorkerWord.ABORTED] == i32(0):
+                                    if (
+                                        (i32(1) == i32(1))
+                                        if fx.const_expr(
+                                            bool(getattr(rt, "stop_on_timeout", False))
+                                        )
+                                        else (
+                                            pages.control[rtm.WorkerWord.ABORTED]
+                                            == i32(0)
+                                        )
+                                    ):
                                         _merge_ragged_verify_slice(
                                             bufs,
                                             sink_base,
@@ -1887,7 +1904,16 @@ def _attend_relbias_verify_splitkv(
                                                 * i32(VERIFY_FLAG_STRIDE),
                                                 done_tag,
                                             )
-                                    if pages.control[rtm.WorkerWord.ABORTED] == i32(0):
+                                    if (
+                                        (i32(1) == i32(1))
+                                        if fx.const_expr(
+                                            bool(getattr(rt, "stop_on_timeout", False))
+                                        )
+                                        else (
+                                            pages.control[rtm.WorkerWord.ABORTED]
+                                            == i32(0)
+                                        )
+                                    ):
                                         if fx.const_expr(wait_gate_tag is not None):
                                             _poll_gate_ready(
                                                 ctx,
@@ -2034,7 +2060,11 @@ def _attend_relbias_verify_splitkv(
                                 (i32(pair_flag_base) + rk) * i32(VERIFY_FLAG_STRIDE),
                                 done_tag,
                             )
-                    if pages.control[rtm.WorkerWord.ABORTED] == i32(0):
+                    if (
+                        (i32(1) == i32(1))
+                        if fx.const_expr(bool(getattr(rt, "stop_on_timeout", False)))
+                        else (pages.control[rtm.WorkerWord.ABORTED] == i32(0))
+                    ):
                         if fx.const_expr(wait_gate_tag is not None):
                             _poll_gate_ready(
                                 ctx,

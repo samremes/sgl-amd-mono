@@ -202,3 +202,25 @@ def test_inkling2_wide_tapespec_lds_fit():
             )
             spec, _ = make_tape_spec(eng, cu_lds_bytes=163840, peer_capacity_rows=256)
             assert spec.check().lds_bytes <= 163840
+
+
+def test_inkling2_resolve_deadline_s(monkeypatch):
+    import sys
+    from types import ModuleType
+
+    pkg = ModuleType("sglang")
+    pkg.__path__ = []  # type: ignore[attr-defined]
+    srt = ModuleType("sglang.srt")
+    srt.__path__ = []  # type: ignore[attr-defined]
+    rc = ModuleType("sglang.srt.runtime_context")
+    monkeypatch.setitem(sys.modules, "sglang", pkg)
+    monkeypatch.setitem(sys.modules, "sglang.srt", srt)
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", rc)
+
+    assert inkling2._resolve_deadline_s(60.0) == 60.0
+    rc.get_device = lambda: SimpleNamespace(watchdog_timeout=300.0)  # type: ignore[attr-defined]
+    assert inkling2._resolve_deadline_s(60.0) == 150.0
+    rc.get_device = lambda: SimpleNamespace(watchdog_timeout=1200.0)  # type: ignore[attr-defined]
+    assert inkling2._resolve_deadline_s(60.0) == inkling2.MAX_STEP_DEADLINE_S
+    rc.get_device = lambda: SimpleNamespace(watchdog_timeout=60.0)  # type: ignore[attr-defined]
+    assert inkling2._resolve_deadline_s(30.0) == 30.0

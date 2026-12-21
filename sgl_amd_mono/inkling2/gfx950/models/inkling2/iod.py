@@ -74,8 +74,14 @@ assert (INK_IOD_VERIFY_L1_BASE - INK_IOD_AR_MSQ_BASE) % 2 == 1
 @flyc.jit
 def poll_hbm_one(ctx, rt, ctrl_words, buf, slot, tag):
     """Single-thread (tid == 0) poll until HBM ``Scope.DEVICE`` i32 slot ``buf[slot] == tag`` (timeout-guarded)."""
+    stop_on_timeout = bool(getattr(rt, "stop_on_timeout", False))
     wave0 = mem.readfirstlane(fx.Int32(ctx.tid)) < fx.Int32(LANES)
-    if wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == fx.Int32(0)):  # noqa: SIM102
+    do_wait = (
+        wave0
+        if fx.const_expr(stop_on_timeout)
+        else (wave0 & (ctrl_words[rtm.WorkerWord.ABORTED] == fx.Int32(0)))
+    )
+    if do_wait:  # noqa: SIM102
         if fx.Int32(ctx.tid) == fx.Int32(0):
             seen = buf.load(slot)
             if seen != tag:
@@ -86,9 +92,12 @@ def poll_hbm_one(ctx, rt, ctrl_words, buf, slot, tag):
                     if (rtm.realtime() - start > rt.timeout_ticks) & (seen != tag):
                         timed_out = fx.Int32(1)
                 if timed_out != fx.Int32(0):
-                    ctrl_words[rtm.WorkerWord.ABORTED] = fx.Int32(1)
-                    rtm.record_error(
-                        rt.sync, rt.mailbox, rtm.ExitStatus.GRID_SYNC_TIMEOUT
+                    rtm.handle_timeout(
+                        rt.sync,
+                        rt.mailbox,
+                        ctrl_words,
+                        rtm.ExitStatus.GRID_SYNC_TIMEOUT,
+                        stop_on_timeout=stop_on_timeout,
                     )
     fx.barrier()
     fx.memory_fence(syncscope=rtm.WORKGROUP, ordering=fx.AtomicOrdering.Acquire)
